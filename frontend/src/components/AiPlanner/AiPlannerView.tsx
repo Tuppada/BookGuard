@@ -12,6 +12,11 @@ import {
   TransportCards
 } from './PlannerCards';
 import { TripPlanPanel } from './TripPlanPanel';
+import {
+  PackagePaymentGateway,
+  type PackageHoldInfo,
+  type CustomerDetails
+} from './PackagePaymentGateway';
 import './AiPlanner.css';
 
 const SESSION_KEY = 'bookguard.planner.session';
@@ -47,6 +52,9 @@ export const AiPlannerView: React.FC = () => {
   const [suggestions, setSuggestions] = useState<string[]>(STARTER_PROMPTS);
   const [aiMode, setAiMode] = useState<'llm' | 'demo' | null>(null);
   const [geminiUsage, setGeminiUsage] = useState<{ calls: number; callsWithUsage: number; inputTokens: number; outputTokens: number; totalTokens: number } | null>(null);
+  const [paymentGatewayOpen, setPaymentGatewayOpen] = useState(false);
+  const [packageHold, setPackageHold] = useState<PackageHoldInfo | null>(null);
+  const [packageBookingTurn, setPackageBookingTurn] = useState<ChatTurn | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
   // Restore an existing session (text history + trip state) after a page reload.
@@ -110,6 +118,59 @@ export const AiPlannerView: React.FC = () => {
 
   const act = async (action: PlannerAction, target: PlannerTarget, itemId?: string, mode?: string) => {
     if (!sessionId || busy || restoring) return;
+
+    // Reserve Complete Package → open the dedicated payment gateway with a 1-minute timer
+    if (action === 'book' && target === 'package' && trip) {
+      const numTravellers = trip.travellers ?? 1;
+      const numDays = trip.durationDays ?? 3;
+      const total =
+        (trip.estimate?.total) ??
+        ((trip.transport ? trip.transport.pricePerPerson * numTravellers * 2 : 0) +
+          (trip.hotel ? trip.hotel.pricePerNight * Math.max(1, numDays - 1) : 0) +
+          trip.places.reduce((acc, p) => acc + (p.entryFeeInr || 0) * numTravellers, 0));
+
+      // Step 1: Call chat action "book package" to get a booking request with a hold + bookingId.
+      setMessages(prev => [...prev, { id: newId(), role: 'user', text: 'Reserve Complete Package' }]);
+      setBusy(true);
+      let turn: ChatTurn | null = null;
+      try {
+        turn = await chatApi.action(sessionId, action, target, itemId, mode);
+        applyTurn(turn);
+      } catch (err) {
+        fail(err);
+        setBusy(false);
+        return;
+      } finally {
+        setBusy(false);
+      }
+
+      // Step 2: Extract bookingId + hold expiry from the returned booking request,
+      // falling back to a synthetic 60-second window if no hold info is attached.
+      const bookingRecord = turn?.bookingRequest ?? null;
+      const items: PackageHoldInfo['bookingRequests'] =
+        turn?.trip.bookingRequests.map(b => ({ type: b.type, itemId: b.itemId, itemName: b.itemName })) ??
+        (trip.transport ? [{ type: 'transport_booking', itemId: trip.transport.id, itemName: `${trip.transport.operator} ${trip.transport.code}` }] : []).concat(
+          trip.hotel ? [{ type: 'hotel_booking', itemId: trip.hotel.id, itemName: trip.hotel.name }] : []
+        );
+
+      const backendHold = bookingRecord?.booking?.hold;
+      const expiresAt =
+        backendHold?.expiresAt
+          ? new Date(backendHold.expiresAt).toISOString()
+          : new Date(Date.now() + 60_000).toISOString();
+
+      setPackageBookingTurn(turn);
+      setPackageHold({
+        bookingId: bookingRecord?.bookingId ?? undefined,
+        holdId: bookingRecord?.requestId ?? undefined,
+        expiresAt,
+        totalAmountInr: total,
+        bookingRequests: items
+      });
+      setPaymentGatewayOpen(true);
+      return;
+    }
+
     const label = { select: 'Select', book: 'Book', remove: 'Remove', change: 'Change', cheaper: 'Cheaper options', add: 'Add', show: 'Show' }[action];
     const userText = target === 'priority'
       ? (action === 'change' ? 'Change booking priority' : `Priority: ${String(mode || itemId).toUpperCase()} first`)
@@ -141,6 +202,47 @@ export const AiPlannerView: React.FC = () => {
     setTrip(null);
     setSuggestions(STARTER_PROMPTS);
     setMessages([WELCOME]);
+    setPaymentGatewayOpen(false);
+    setPackageHold(null);
+    setPackageBookingTurn(null);
+  };
+
+  const handlePaymentSuccess = (customer: CustomerDetails, paymentInfo: { method: string; ref: string; paidAt: string }) => {
+    const turn = packageBookingTurn;
+    const assistantText =
+      `🎉 Payment of ${packageHold ? '₹' + Math.round(packageHold.totalAmountInr).toLocaleString('en-IN') : 'the package amount'} was confirmed. ` +
+      `BookGuard's saga engine secured all inventory for your package. ` +
+      `A confirmation email with e-tickets and vouchers has been sent to ${customer.email}. ` +
+      `Traveller: ${customer.fullName} · Paid via ${paymentInfo.method} · Ref: ${paymentInfo.ref}.`;
+    setMessages(prev => [...prev, {
+      id: newId(),
+      role: 'assistant',
+      text: assistantText,
+      turn: turn ?? undefined
+    }]);
+    // Keep the gateway open until the user dismisses it (success screen shows booking details).
+  };
+
+  const handlePaymentExpired = () => {
+    setMessages(prev => [...prev, {
+      id: newId(),
+      role: 'error',
+      text: 'The 1-minute payment window for your package closed. Held inventory has been returned to the pool. You can reserve again anytime.'
+    }]);
+  };
+
+  const handlePaymentCancelled = () => {
+    setMessages(prev => [...prev, {
+      id: newId(),
+      role: 'error',
+      text: 'Payment was not completed. No money was charged. You can re-initiate the package reservation when ready.'
+    }]);
+  };
+
+  const handleGatewayClose = () => {
+    setPaymentGatewayOpen(false);
+    setPackageHold(null);
+    setPackageBookingTurn(null);
   };
 
   // Cards always reflect the latest trip, so "Selected" is current even on older messages.
@@ -216,6 +318,19 @@ export const AiPlannerView: React.FC = () => {
       </section>
 
       <TripPlanPanel trip={trip} onReset={reset} busy={busy || restoring} onAction={act} />
+
+      {trip && (
+        <PackagePaymentGateway
+          open={paymentGatewayOpen}
+          trip={trip}
+          hold={packageHold}
+          onClose={handleGatewayClose}
+          onSuccess={handlePaymentSuccess}
+          onExpired={handlePaymentExpired}
+          onCancelled={handlePaymentCancelled}
+          timerSeconds={60}
+        />
+      )}
     </div>
   );
 };
