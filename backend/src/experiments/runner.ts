@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildApp } from '../server.js';
 import { query } from '../db/client.js';
+import { issueToken } from '../auth/session.js';
 import { createResourceSet, createSyntheticDataset, openExperimentDatabase } from './isolation.js';
 import { aggregate } from './measure.js';
 import { EXPERIMENTS, invariantCriteria, type ExperimentDefinition, type RunOptions } from './scenarios.js';
@@ -65,9 +66,15 @@ export async function runExperiments(options: RunnerOptions): Promise<RunResult>
   const db = await openExperimentDatabase(options.engine, runId, { serverUrl: options.serverUrl, keepDatabase: options.keepDatabase });
   let teardown = '';
   const experiments: ExperimentResult[] = [];
+  const prevFaultInjection = process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Refusing to run fault-injection experiments when NODE_ENV=production');
+  }
+  process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = 'true';
   try {
     await createSyntheticDataset();
     const app = await buildApp();
+    const authToken = issueToken(`exp-operator-${runId}`, 'operator');
     let resourceCounter = 0;
     try {
       for (const def of selected) {
@@ -79,6 +86,7 @@ export async function runExperiments(options: RunnerOptions): Promise<RunResult>
         try {
           output = await def.run({
             app,
+            authToken,
             runId,
             experimentId: def.id,
             options: { requests: options.requests, concurrency: options.concurrency, seed: options.seed },
@@ -135,6 +143,8 @@ export async function runExperiments(options: RunnerOptions): Promise<RunResult>
       await app.close();
     }
   } finally {
+    if (prevFaultInjection === undefined) delete process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+    else process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = prevFaultInjection;
     teardown = await db.teardown();
   }
 

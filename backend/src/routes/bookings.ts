@@ -1,5 +1,6 @@
 import { FastifyInstance, FastifyPluginOptions, FastifyReply } from 'fastify';
 import { query } from '../db/client.js';
+import { currentUserId } from '../auth/session.js';
 import {
   holdInventory,
   confirmBooking,
@@ -65,9 +66,12 @@ async function confirmResponse(
   }
   if (result.outcome === 'CONFIRMED') {
     const { passengerDetails, paymentDetails, travellerName } = ctx;
-    const assignedSeat = passengerDetails?.seatPreference
-      ? `Seat 14B (${passengerDetails.seatPreference})`
-      : 'Seat 14B (Window)';
+    // One seat per passenger, assigned consecutively from row 14 (demo seat map).
+    const group: any[] = Array.isArray(passengerDetails?.passengers) && passengerDetails.passengers.length
+      ? passengerDetails.passengers : [passengerDetails ?? { name: travellerName }];
+    const seats = group.map((p, i) => `${14 + Math.floor(i / 6)}${'ABCDEF'[i % 6]} (${p.seatPreference || 'Window Seat'})`);
+    const assignedSeat = seats.map(x => `Seat ${x}`).join(', ');
+    const allNames = group.map(p => p.name).filter(Boolean).join(', ');
     return {
       statusCode: 200,
       body: {
@@ -79,7 +83,7 @@ async function confirmResponse(
         resourceType: result.item?.resourceType,
         quantity: result.quantity,
         pnr: result.pnr,
-        travellerName: passengerDetails?.name || travellerName,
+        travellerName: allNames || passengerDetails?.name || travellerName,
         passengerDetails: passengerDetails || { name: travellerName },
         paymentDetails: paymentDetails || { method: 'UPI (Google Pay / PhonePe)', ref: `UPI-${Date.now().toString().slice(-8)}` },
         totalAmount: result.totalAmount,
@@ -116,6 +120,16 @@ async function confirmResponse(
   };
 }
 
+/** A logged-in user may only confirm / release / cancel their own bookings. No login = prototype behaviour. */
+async function ownsBooking(bookingId: string): Promise<boolean> {
+  const uid = currentUserId();
+  if (!uid) return true;
+  const r = await query<{ traveller_id: string }>(`SELECT traveller_id FROM bookings WHERE id = $1`, [bookingId]);
+  return r.rows.length === 0 || r.rows[0].traveller_id === uid;
+}
+const notOwner = (reply: FastifyReply) =>
+  reply.status(403).send({ success: false, error: 'NOT_YOUR_BOOKING', message: 'This booking belongs to another user.' });
+
 export default async function bookingRoutes(fastify: FastifyInstance, _opts: FastifyPluginOptions) {
   // 1. Create temporary hold (AVAILABLE -> HELD). Optional Idempotency-Key header.
   fastify.post('/api/bookings/hold', async (req, reply) => {
@@ -126,7 +140,9 @@ export default async function bookingRoutes(fastify: FastifyInstance, _opts: Fas
       ttlSeconds?: number;
       language?: string;
     };
-    const { travellerId = 'traveller_priya', inventoryId, quantity, ttlSeconds, language = 'en' } = body;
+    const { travellerId: bodyTravellerId = 'traveller_priya', inventoryId, quantity, ttlSeconds, language = 'en' } = body;
+    // A logged-in user always books as themselves, whatever the request body says.
+    const travellerId = currentUserId() ?? bodyTravellerId;
 
     if (!inventoryId) {
       return reply.status(400).send({ success: false, error: 'INVALID_REQUEST', message: 'inventoryId is required' });
@@ -186,6 +202,7 @@ export default async function bookingRoutes(fastify: FastifyInstance, _opts: Fas
       paymentDetails?: any;
     };
     const { bookingId, travellerName = 'Priya Sharma', language = 'en', passengerDetails, paymentDetails } = body;
+    if (bookingId && !(await ownsBooking(bookingId))) return notOwner(reply);
 
     if (!bookingId) {
       return reply.status(400).send({ success: false, error: 'INVALID_REQUEST', message: 'bookingId is required' });
@@ -265,6 +282,7 @@ export default async function bookingRoutes(fastify: FastifyInstance, _opts: Fas
   fastify.post('/api/bookings/:id/release', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { reason } = (req.body || {}) as { reason?: string };
+    if (!(await ownsBooking(id))) return notOwner(reply);
     try {
       const result = await releaseBooking(id, reason);
       return reply.send({
@@ -345,6 +363,7 @@ export default async function bookingRoutes(fastify: FastifyInstance, _opts: Fas
     if (!bookingId) {
       return reply.status(400).send({ success: false, error: 'INVALID_REQUEST', message: 'bookingId is required' });
     }
+    if (!(await ownsBooking(bookingId))) return notOwner(reply);
     try {
       const result = await cancelBooking(bookingId, reason);
       return reply.send({
@@ -359,7 +378,8 @@ export default async function bookingRoutes(fastify: FastifyInstance, _opts: Fas
 
   // 5. Retrieve all trips/bookings for traveller (My Trips dashboard)
   fastify.get('/api/bookings/my-trips', async (req, reply) => {
-    const { travellerId = 'traveller_priya' } = req.query as { travellerId?: string };
+    const { travellerId: queryTravellerId = 'traveller_priya' } = req.query as { travellerId?: string };
+    const travellerId = currentUserId() ?? queryTravellerId;
 
     const tripsRes = await query(`
       SELECT 

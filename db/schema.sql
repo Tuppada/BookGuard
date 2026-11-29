@@ -26,8 +26,11 @@ CREATE TABLE travellers (
     email VARCHAR(255) NOT NULL,
     phone VARCHAR(32) NOT NULL,
     language_pref VARCHAR(8) DEFAULT 'en' NOT NULL,
+    username VARCHAR(64),
+    password_hash VARCHAR(255),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS travellers_username_uidx ON travellers (LOWER(username));
 
 -- 2. Inventory (Authoritative Source of Truth)
 -- INVARIANT: available_quantity + held_quantity + confirmed_quantity = total_quantity
@@ -93,7 +96,8 @@ CREATE TABLE idempotency_keys (
     status_code INT NOT NULL,
     response_body JSONB NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE DEFAULT (CURRENT_TIMESTAMP + INTERVAL '24 hours') NOT NULL
 );
 
 -- 6. Booking Items (Supports multi-leg: Flight + Hotel)

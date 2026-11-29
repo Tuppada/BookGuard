@@ -23,6 +23,8 @@ import { destinationById, listDestinations, listHotels, listPlaces, listTranspor
 import { findSession } from '../chat/orchestrator.js';
 import { chatModel, chatProvider, getGeminiUsage } from '../chat/llmExtractor.js';
 import crypto from 'crypto';
+import { agentControlStatus, stopAgent, resumeAgent } from '../agentControl.js';
+import { getAgentTrace } from '../agentTrace.js';
 
 /**
  * AI Travel Planner API. See docs/AI_TRAVEL_PLANNER.md for request/response formats.
@@ -50,6 +52,23 @@ export default async function chatRoutes(fastify: FastifyInstance, _opts: Fastif
     demoDataNotice: DEMO_DATA_NOTICE
   }));
 
+  fastify.get('/api/control/status', async () => ({
+    success: true,
+    ...agentControlStatus()
+  }));
+
+  fastify.post('/api/control/stop', async () => ({
+    success: true,
+    action: 'STOPPED',
+    ...stopAgent()
+  }));
+
+  fastify.post('/api/control/resume', async () => ({
+    success: true,
+    action: 'RESUMED',
+    ...resumeAgent()
+  }));
+
   // Developer diagnostics use only usageMetadata returned by Gemini; no estimated tokens.
   fastify.get('/api/chat/usage', async () => ({ success: true, usage: getGeminiUsage() }));
 
@@ -73,6 +92,14 @@ export default async function chatRoutes(fastify: FastifyInstance, _opts: Fastif
       }
       const mode = ['flight', 'train', 'bus', 'hotel'].includes(body.mode ?? '') ? (body.mode as any) : null;
       return { success: true, ...(await handleUiAction(body.sessionId, { action: body.action, target: body.target as any, itemId: body.itemId, mode })) };
+    })
+  );
+
+  fastify.get('/api/chat/session/:id/trace', (req, reply) =>
+    guard(reply, async () => {
+      const sessionId = (req.params as { id: string }).id;
+      if (!findSession(sessionId)) return fail(reply, 404, 'SESSION_NOT_FOUND', 'Chat session was not found.');
+      return { success: true, sessionId, trace: getAgentTrace(sessionId) };
     })
   );
 

@@ -160,15 +160,22 @@ function detectOptionIndex(t: string): number | null {
   return m ? parseInt(m[1], 10) : null;
 }
 
-/** Captures "trip to X", "visit X"... so unsupported destinations can be reported by name. */
+/** Captures "trip to X", "visit X", "hotel in X", "flight to X", "itinerary for X"... so unsupported destinations can be reported by name. */
 function rawDestinationPhrase(t: string): string | null {
   const m = t.match(
-    /\b(?:visit(?:ing)?|trip to|go(?:ing)? to|travel(?:ling)? to|holiday (?:in|to)|vacation (?:in|to)|plan (?:a )?trip to|hotels? in|fly to|head(?:ing)? to)\s+([a-z][a-z ]{1,30}?)(?=\s+(?:for|with|from|on|in|next|this|by|and|under|starting)\b|[,.!?]|$)/
+    /\b(?:visit(?:ing)?|trip to|go(?:ing)? to|travel(?:ling)? to|holiday (?:in|to)|vacation (?:in|to)|plan (?:a )?(?:\d+[- ]day )?(?:trip|itinerary) (?:to|for|in)|itinerary (?:for|to|in)|hotels?(?: rooms?)? in|stay in|accommodation in|flights? to|fly(?:ing)? to|head(?:ing)? to|(?:change|switch)(?: the| my)? destination to|(?:change|switch)(?: the| my)? location to|make it)\s+([a-z][a-z ]{1,30}?)(?=\s+(?:for|with|from|on|in|next|this|tomorrow|today|by|and|under|starting|please)\b|[,.!?]|\s*$)/
   );
   if (!m) return null;
   const phrase = m[1].replace(/^(the|a|an)\s+/, '').trim();
-  if (!phrase || /^(a|the|my|somewhere|trip|holiday)$/.test(phrase)) return null;
+  if (!phrase || /^(a|the|my|somewhere|trip|holiday|itinerary|international|domestic|hotel|flight|train|bus)$/.test(phrase)) return null;
   return phrase;
+}
+
+function isBookingCapabilityQuestion(t: string): boolean {
+  return (
+    /\b(?:can|do|does|will|is)\s+(?:bookguard|you|this(?: app| system| chatbot)?|it)\b[^.!?]*\b(?:actually|really|truly|genuinely)?\s*(?:make|execute|complete|process|place|do)?\s*(?:a |the |real |actual )?(?:book(?:ing)?s?|reserv(?:e|ation)s?|payments?|charge)\b/.test(t) ||
+    /\b(?:are these|is this)\s+(?:real|actual|live)\s+(?:bookings?|flights?|hotels?|tickets?|prices?)\b/.test(t)
+  );
 }
 
 export function extractIntentDemo(message: string, trip: TripState, today: string): TravelIntent {
@@ -199,8 +206,19 @@ export function extractIntentDemo(message: string, trip: TripState, today: strin
 
   // --- Origin: "from X", "starting from X", "I'm in X" ---
   let rest = t;
-  const originMatch = t.match(/\b(?:from|starting (?:from|in)|leaving from|departing from|i'?m in|i am in|i live in|based in)\s+([a-z][a-z ]{1,25}?)(?=\s+(?:to|on|for|with|and|in|next|this|by|starting)\b|[,.!?]|\s*$)/);
-  if (originMatch) {
+  const routeMatch = t.match(/\b(?:from|starting from)\s+([a-z][a-z ]{1,25}?)\s+to\s+([a-z][a-z ]{1,25}?)(?=\s+(?:for|with|on|by|in|next|this|tomorrow|today|via|train|flight|bus|hotel|and)\b|[,.!?]|\s*$)/);
+  if (routeMatch) {
+    const originCity = resolveCity(routeMatch[1].trim());
+    if (originCity) intent.origin = originCity.name;
+    else intent.origin = routeMatch[1].trim();
+    const destinationCity = resolveDestination(routeMatch[2].trim());
+    if (destinationCity) intent.destination = destinationCity.name;
+    else intent.destination = routeMatch[2].trim();
+    rest = t.replace(routeMatch[0], ' ');
+  }
+
+  const originMatch = t.match(/\b(?:from|starting (?:from|in)|leaving from|departing from|change(?: the)? origin to|change(?: the)? starting (?:city|point|location) to|i'?m in|i am in|i live in|based in)\s+([a-z][a-z ]{1,25}?)(?=\s+(?:to|on|for|with|and|in|next|this|by|starting)\b|[,.!?]|\s*$)/);
+  if (!routeMatch && originMatch) {
     const city = resolveCity(originMatch[1]);
     intent.origin = city ? city.name : originMatch[1].trim();
     rest = t.replace(originMatch[0], ' ');
@@ -230,6 +248,11 @@ export function extractIntentDemo(message: string, trip: TripState, today: strin
     const n = toNumber(dur[1]);
     if (n) intent.durationDays = dur[2].startsWith('night') ? n + 1 : n;
   }
+  const changedDuration = t.match(new RegExp(`\\b(?:make it|change (?:the )?duration to|set (?:the )?duration to|make the trip)\\s+${NUM}\\s+days?\\b`));
+  if (changedDuration) {
+    const n = toNumber(changedDuration[1]);
+    if (n) intent.durationDays = n;
+  }
   const moreDays = t.match(new RegExp(`\\b(?:add|extend(?: it| the trip)? by|${NUM} more)\\s*${NUM}?\\s*(?:more\\s+)?days?\\b`));
   if (/\b(one|a|1) more day\b|\badd (a|one) day\b|\bextend (it |the trip )?by (a|one) day\b/.test(t)) {
     intent.durationDelta = 1;
@@ -251,9 +274,11 @@ export function extractIntentDemo(message: string, trip: TripState, today: strin
   const lessPeople = t.match(new RegExp(`\\b(?:remove|minus|less|drop)\\s+${NUM}\\s+(people|persons|travell?ers|friends|adults|members|guests|person)\\b`));
   const withFriends = t.match(new RegExp(`\\bwith\\s+(?:my\\s+)?${NUM}\\s+(friends|colleagues|kids|children|others|people|family members)\\b`));
   const forPeople = t.match(new RegExp(`\\b(?:for|we are|we're|group of|family of|party of|total(?: of)?)\\s+${NUM}\\s*(people|persons|pax|travell?ers|adults|of us|members|guests)?\\b`));
+  const changeTravellersTo = t.match(new RegExp(`\\b(?:change|set|make)\\s+(?:the\\s+)?(?:number of\\s+)?(?:travell?ers|people|guests|headcount)\\s+(?:to|=)\\s*${NUM}\\b`));
   const nPeople = t.match(new RegExp(`\\b${NUM}\\s+(people|persons|pax|travell?ers|adults|guests)\\b`));
   if (addPeople) intent.travellersDelta = toNumber(addPeople[1]);
   else if (lessPeople) intent.travellersDelta = -(toNumber(lessPeople[1]) ?? 0) || null;
+  else if (changeTravellersTo) intent.travellers = toNumber(changeTravellersTo[1]);
   else if (withFriends) intent.travellers = (toNumber(withFriends[1]) ?? 0) + 1;
   else if (forPeople && (forPeople[2] || /\b(we are|we're|group of|family of|party of)\b/.test(forPeople[0]))) {
     intent.travellers = toNumber(forPeople[1]);
@@ -331,6 +356,7 @@ export function extractIntentDemo(message: string, trip: TripState, today: strin
   if (/\b(book|reserve) (everything|all|the (whole|entire) trip|both)\b/.test(t)) intent.target = 'trip';
 
   if (/\b(start over|reset|new trip|clear (the |my )?(plan|trip)|forget (it|everything))\b/.test(t)) choose('reset');
+  else if (isBookingCapabilityQuestion(t)) choose('general_question');
   else if (/\b(book|reserve)\b/.test(t) && !/\bbooking (options|status)\b/.test(t)) choose('book');
   else if (/\b(remove|drop|delete|no need for|don'?t need|do not need|skip|without)\b/.test(t) && target && target !== 'trip' && intent.travellersDelta == null) choose('remove_item');
   else if (/\badd\b/.test(t) && (target === 'transport' || target === 'hotel' || target === 'place') && intent.travellersDelta == null && intent.durationDelta == null) choose('add_item');
@@ -351,7 +377,12 @@ export function extractIntentDemo(message: string, trip: TripState, today: strin
     intent.reply = 'Hi! Tell me where you would like to go, and I will put together a trip plan for you.';
   }
   if (intent.intent === 'general_question') {
-    intent.reply = null; // orchestrator answers with what it can do in demo mode
+    if (isBookingCapabilityQuestion(t)) {
+      intent.reply =
+        'BookGuard executes grounded demo booking requests (with distributed Saga locking, rollback, and idempotency) for its supported Indian destinations — it does not process real airline/hotel payments or execute international bookings. Would you like to try a domestic demo trip or get general planning advice for a destination?';
+    } else {
+      intent.reply = null; // orchestrator answers with what it can do in demo mode
+    }
   }
   intent.action =
     intent.intent === 'book' ? 'create_booking_request'

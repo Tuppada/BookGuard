@@ -107,26 +107,31 @@ export function HotelCards({ hotels, trip, busy, onAction }: { hotels: HotelOpti
       <div className="card-row">
         {hotels.map(h => {
           const selected = trip.hotel?.id === h.id;
+          const isReadOnlyRef = h.id.startsWith('intl-ref-');
           return (
             <div key={h.id} className={`opt-card${selected ? ' selected' : ''}`}>
               <div className="opt-title">{h.name}</div>
               <div className="opt-meta">{h.area} · ★ {h.rating.toFixed(1)} · {h.tier}</div>
               <div className="opt-price">{formatInr(h.pricePerNight)}<span className="opt-meta"> / night</span></div>
               <div className="opt-tags">
-                <SourceTag source={h.source} />
+                {isReadOnlyRef ? (
+                  <span className="tag live" title="Live Google Hotels price mirrored into BookGuard demo inventory (no real payment)">Google Live · Demo Hold</span>
+                ) : (
+                  <SourceTag source={h.source} />
+                )}
                 {selected && <span className="tag live">✓ In Package</span>}
               </div>
               <div className="opt-actions">
                 {selected ? (
                   <>
-                    <button className="btn-sm primary" disabled={busy} onClick={() => onAction('book', 'hotel', h.id)}>Book</button>
+                    <button className="btn-sm primary" disabled={busy} onClick={() => onAction('book', 'hotel', h.id)}>{isReadOnlyRef ? 'Demo Book' : 'Book'}</button>
                     <button className="btn-sm" disabled={busy} onClick={() => onAction('change', 'hotel')}>Change</button>
                     <button className="btn-sm danger" disabled={busy} onClick={() => onAction('remove', 'hotel')}>Remove</button>
                   </>
                 ) : (
                   <>
                     <button className="btn-sm" disabled={busy} onClick={() => onAction('select', 'hotel', h.id)}>Add to package</button>
-                    <button className="btn-sm primary" disabled={busy} onClick={() => onAction('book', 'hotel', h.id)}>Book</button>
+                    <button className="btn-sm primary" disabled={busy} onClick={() => onAction('book', 'hotel', h.id)}>{isReadOnlyRef ? 'Demo Book' : 'Book'}</button>
                   </>
                 )}
               </div>
@@ -182,6 +187,7 @@ export function TransportCards({ options, trip, busy, onAction }: { options: Tra
       <div className="card-row">
         {filtered.map(o => {
           const selected = trip.transport?.id === o.id;
+          const isReadOnlyRef = o.id.startsWith('intl-ref-');
           return (
             <div key={o.id} className={`opt-card${selected ? ' selected' : ''}`}>
               <div className="opt-title">{MODE_ICON[o.mode]} {o.operator}</div>
@@ -189,20 +195,24 @@ export function TransportCards({ options, trip, busy, onAction }: { options: Tra
               <div className="opt-price">{formatInr(o.pricePerPerson)}<span className="opt-meta"> / person</span></div>
               <div className="opt-tags">
                 <span className="tag">{o.mode}</span>
-                <SourceTag source={o.source} />
+                {isReadOnlyRef ? (
+                  <span className="tag live" title="Live Google Flights fare mirrored into BookGuard demo inventory (no real payment)">Google Live · Demo Hold</span>
+                ) : (
+                  <SourceTag source={o.source} />
+                )}
                 {selected && <span className="tag live">✓ In Package</span>}
               </div>
               <div className="opt-actions">
                 {selected ? (
                   <>
-                    <button className="btn-sm primary" disabled={busy} onClick={() => onAction('book', 'transport', o.id)}>Book</button>
+                    <button className="btn-sm primary" disabled={busy} onClick={() => onAction('book', 'transport', o.id)}>{isReadOnlyRef ? 'Demo Book' : 'Book'}</button>
                     <button className="btn-sm" disabled={busy} onClick={() => onAction('change', 'transport')}>Change</button>
                     <button className="btn-sm danger" disabled={busy} onClick={() => onAction('remove', 'transport')}>Remove</button>
                   </>
                 ) : (
                   <>
                     <button className="btn-sm" disabled={busy} onClick={() => onAction('select', 'transport', o.id)}>Add to package</button>
-                    <button className="btn-sm primary" disabled={busy} onClick={() => onAction('book', 'transport', o.id)}>Book</button>
+                    <button className="btn-sm primary" disabled={busy} onClick={() => onAction('book', 'transport', o.id)}>{isReadOnlyRef ? 'Demo Book' : 'Book'}</button>
                   </>
                 )}
               </div>
@@ -425,6 +435,7 @@ export function PackageSummaryCard({ trip, busy, onAction }: { trip: TripState; 
 }
 
 export function BookingRequestCard({ record }: { record: BookingRequestRecord }) {
+  const [currentStatus, setCurrentStatus] = useState(record.status);
   const [secondsRemaining, setSecondsRemaining] = useState(0);
   const [method, setMethod] = useState<'WALLET' | 'UPI' | 'CARD'>('UPI');
   const [paymentBusy, setPaymentBusy] = useState(false);
@@ -432,8 +443,13 @@ export function BookingRequestCard({ record }: { record: BookingRequestRecord })
   const expiryChecked = useRef(false);
   const bookingId = record.bookingId;
   const expiresAt = record.booking?.hold?.expiresAt;
+
   useEffect(() => {
-    if (record.status !== 'HELD' || !bookingId || !expiresAt) return;
+    setCurrentStatus(record.status);
+  }, [record.status]);
+
+  useEffect(() => {
+    if (currentStatus !== 'HELD' || !bookingId || !expiresAt) return;
     expiryChecked.current = false;
     const tick = () => {
       const remaining = Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 1000));
@@ -441,25 +457,37 @@ export function BookingRequestCard({ record }: { record: BookingRequestRecord })
       if (remaining === 0 && !expiryChecked.current) {
         expiryChecked.current = true;
         getBookingStatus(bookingId).then(s => {
-          if (s.status === 'EXPIRED' || s.status === 'RELEASED') setPaymentMessage('Payment session expired. The backend released the hold.');
-          else if (s.status === 'CONFIRMED') setPaymentMessage('Booking confirmed.');
-          else setPaymentMessage('The backend is still checking this hold. Refresh booking status before retrying.');
+          if (s.status === 'EXPIRED' || s.status === 'RELEASED') {
+            setCurrentStatus(s.status);
+            setPaymentMessage('Payment session expired. The backend released the hold.');
+          } else if (s.status === 'CONFIRMED') {
+            setCurrentStatus('CONFIRMED');
+            setPaymentMessage('Booking confirmed.');
+          } else {
+            setPaymentMessage('The backend is still checking this hold. Refresh booking status before retrying.');
+          }
         }).catch(() => setPaymentMessage('Could not verify the hold status. Reconnect before retrying.'));
       }
     };
     tick();
     const timer = window.setInterval(tick, 250);
     return () => window.clearInterval(timer);
-  }, [record.status, bookingId, expiresAt]);
+  }, [currentStatus, bookingId, expiresAt]);
 
   const pay = async () => {
     if (!bookingId) return;
     setPaymentBusy(true); setPaymentMessage('');
     try {
       const { data: body } = await confirmBooking(bookingId, 'BookGuard traveller', `planner-pay-${bookingId}`, 'en', undefined, { method, demo: true });
-      if (body.status === 'CONFIRMED') setPaymentMessage('Demo payment successful. Booking confirmed by the backend.');
-      else if (body.status === 'RECONCILING') setPaymentMessage('The booking is still being verified. Your inventory remains held while the backend reconciles.');
-      else setPaymentMessage(body.message || 'Payment or booking failed. The backend released the hold when appropriate.');
+      if (body.status === 'CONFIRMED') {
+        setCurrentStatus('CONFIRMED');
+        setPaymentMessage('Demo payment successful. Booking confirmed by the backend.');
+      } else if (body.status === 'RECONCILING') {
+        setPaymentMessage('The booking is still being verified. Your inventory remains held while the backend reconciles.');
+      } else {
+        if (body.status) setCurrentStatus(body.status);
+        setPaymentMessage(body.message || 'Payment or booking failed. The backend released the hold when appropriate.');
+      }
     } catch { setPaymentMessage('Could not reach the booking backend. Check booking status before retrying.'); }
     finally { setPaymentBusy(false); }
   };
@@ -469,19 +497,20 @@ export function BookingRequestCard({ record }: { record: BookingRequestRecord })
     setPaymentBusy(true);
     try {
       const body = await releaseHold(bookingId, 'Demo payment failed; release inventory hold');
+      if (body.success) setCurrentStatus('RELEASED');
       setPaymentMessage(body.success ? 'Demo payment failed. The backend released the hold.' : body.message || 'Could not release this hold. Check booking status.');
     } catch { setPaymentMessage('Could not reach the backend to release the hold. Check booking status.'); }
     finally { setPaymentBusy(false); }
   };
 
   const request = record.request as Record<string, any>;
-  const paymentActive = record.status === 'HELD' && record.booking?.status === 'HELD' && !!expiresAt;
+  const paymentActive = currentStatus === 'HELD' && record.booking?.status === 'HELD' && !!expiresAt;
   const timer = `${String(Math.floor(secondsRemaining / 60)).padStart(2, '0')}:${String(secondsRemaining % 60).padStart(2, '0')}`;
   return (
     <div className="booking-card">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
         <strong>Demo booking request · {record.type === 'hotel_booking' ? 'Hotel' : 'Transport'}</strong>
-        <span className={`status-pill ${record.status}`}>{record.status}</span>
+        <span className={`status-pill ${currentStatus}`}>{currentStatus}</span>
       </div>
       {record.message && <div className="opt-meta">{record.message}</div>}
       <div className="opt-meta">
@@ -498,8 +527,8 @@ export function BookingRequestCard({ record }: { record: BookingRequestRecord })
           <button className="btn-sm" disabled={paymentBusy || secondsRemaining <= 0} onClick={() => void pay()}>{paymentBusy ? 'Processing…' : 'Pay & confirm'}</button>
           <button className="btn-sm danger" disabled={paymentBusy || secondsRemaining <= 0} onClick={() => void failPayment()}>Simulate failure</button>
         </div>
-        {paymentMessage && <div role="status" className="opt-meta" style={{ marginTop: 8 }}>{paymentMessage}</div>}
       </div>}
+      {paymentMessage && <div role="status" className="opt-meta" style={{ marginTop: 8, color: currentStatus === 'CONFIRMED' ? '#34D399' : undefined }}>{paymentMessage}</div>}
       <details>
         <summary className="opt-meta" style={{ cursor: 'pointer' }}>Request payload (JSON)</summary>
         <pre>{JSON.stringify(record.request, null, 2)}</pre>

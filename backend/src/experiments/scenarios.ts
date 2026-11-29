@@ -33,6 +33,7 @@ export interface RunOptions {
 
 export interface ExperimentContext {
   app: FastifyInstance;
+  authToken: string;
   runId: string;
   experimentId: string;
   options: RunOptions;
@@ -95,7 +96,7 @@ async function runVariant(
 ): Promise<VariantRun> {
   const outcome = await runWithConcurrency(count, concurrency, async i => {
     const { body, key } = make(i);
-    return recordTrial(ctx.app, { variant, trial: i, body, idempotencyKey: key });
+    return recordTrial(ctx.app, { variant, trial: i, body, idempotencyKey: key, authToken: ctx.authToken });
   });
   markReplays(outcome.results);
   return { variant, trials: outcome.results, wallClockMs: outcome.wallClockMs, concurrency, observedMaxInFlight: outcome.observedMaxInFlight };
@@ -141,19 +142,19 @@ export interface ExpectedOutcome {
 
 /**
  * Saga semantics documented in transactions/saga.ts: reservations run in request order, a reserve
- * failure compensates earlier reservations in reverse, a confirm failure (after capture) compensates
- * every reservation, an authorized-but-uncaptured payment is voided and a captured one refunded.
+ * failure occurs before payment authorization, confirmation failures occur before capture, and
+ * a failed capture is voided rather than reported as a refund.
  */
 export function expectedOutcome(k: number, p: FailurePoint): ExpectedOutcome {
   switch (p.kind) {
     case 'none':
       return { state: 'COMPLETED', compensationsSucceeded: 0, compensationsFailed: 0, captured: true, reversal: null, confirmedLocks: k };
     case 'reserve':
-      return { state: 'ROLLED_BACK', compensationsSucceeded: p.index - 1, compensationsFailed: 0, captured: false, reversal: 'VOIDED', confirmedLocks: 0 };
+      return { state: 'ROLLED_BACK', compensationsSucceeded: p.index - 1, compensationsFailed: 0, captured: false, reversal: null, confirmedLocks: 0 };
     case 'confirm':
-      return { state: 'ROLLED_BACK', compensationsSucceeded: k, compensationsFailed: 0, captured: true, reversal: 'REFUNDED', confirmedLocks: 0 };
+      return { state: 'ROLLED_BACK', compensationsSucceeded: k, compensationsFailed: 0, captured: false, reversal: 'VOIDED', confirmedLocks: 0 };
     case 'reserve-last+cancel-first':
-      return { state: 'ROLLBACK_FAILED', compensationsSucceeded: k - 2, compensationsFailed: 1, captured: false, reversal: 'VOIDED', confirmedLocks: 1 };
+      return { state: 'ROLLBACK_FAILED', compensationsSucceeded: k - 2, compensationsFailed: 1, captured: false, reversal: null, confirmedLocks: 1 };
   }
 }
 
@@ -207,7 +208,7 @@ const E02: ExperimentDefinition = {
     crit('all-rolled-back', 'Every transaction ends ROLLED_BACK', m.totalRequests, m.rolledBackTransactions),
     crit('one-reserve-attempt', 'Exactly one failed reserve per transaction and no successful reserves', [m.totalRequests, 0], [opCount(m, 'RESERVE_FAILED'), opCount(m, 'RESERVE_SUCCEEDED')]),
     crit('no-compensation', 'Nothing to compensate', 0, m.compensationsAttempted),
-    crit('payment-voided', 'Authorized payment voided', m.totalRequests, m.payment.voided),
+    crit('payment-not-started', 'Payment authorization not started', 0, m.payment.authorizationFailed + m.payment.captured + m.payment.voided),
     crit('locks-released', 'All 3 locks per transaction released', 3 * m.totalRequests, m.releasedReservations)
   ]
 };
@@ -229,7 +230,7 @@ const E03: ExperimentDefinition = {
     crit('all-rolled-back', 'Every transaction ends ROLLED_BACK', m.totalRequests, m.rolledBackTransactions),
     crit('two-compensations', 'Two successful compensations per transaction', 2 * m.totalRequests, m.compensationsSucceeded),
     crit('compensation-rate', 'Compensation success rate is 1', 1, m.compensationSuccessRate),
-    crit('no-capture', 'Payment never captured; authorization voided', [0, m.totalRequests], [m.payment.captured, m.payment.voided]),
+    crit('no-capture', 'Payment never captured and no charge reversal is fabricated', [0, 0], [m.payment.captured, m.payment.voided]),
     crit('no-held-capacity', 'No CONFIRMED locks remain', 0, m.confirmedReservations)
   ]
 };
@@ -238,7 +239,7 @@ const E04: ExperimentDefinition = {
   id: 'E04-successful-compensation',
   category: 4,
   title: 'Successful compensation after capture',
-  description: 'All providers reserve and payment is captured, then the transport confirmation fails; every reservation is compensated and the captured payment refunded.',
+  description: 'All providers reserve and confirm, then payment capture fails; every reservation is compensated and the uncaptured payment is voided.',
   async run(ctx) {
     const n = ctx.options.requests ?? 10;
     const c = ctx.options.concurrency ?? 1;
@@ -251,7 +252,7 @@ const E04: ExperimentDefinition = {
     crit('all-rolled-back', 'Every transaction ends ROLLED_BACK', m.totalRequests, m.rolledBackTransactions),
     crit('all-compensated', 'All three reservations compensated per transaction', 3 * m.totalRequests, m.compensationsSucceeded),
     crit('compensation-rate', 'Compensation success rate is 1', 1, m.compensationSuccessRate),
-    crit('payment-refunded', 'Captured payment refunded', [m.totalRequests, m.totalRequests], [m.payment.captured, m.payment.refunded]),
+    crit('payment-voided', 'Uncaptured payment voided', [m.totalRequests, 0], [m.payment.voided, m.payment.captured]),
     crit('no-held-capacity', 'No CONFIRMED locks remain', 0, m.confirmedReservations)
   ]
 };
@@ -295,7 +296,7 @@ const E06: ExperimentDefinition = {
   id: 'E06-payment-authorization-failure',
   category: 6,
   title: 'Payment authorization failure',
-  description: 'The payment gateway declines authorization after resources are locked and before any provider is contacted.',
+  description: 'The payment gateway declines authorization after all forward reservations succeed and before any provider confirmation.',
   async run(ctx) {
     const n = ctx.options.requests ?? 10;
     const c = ctx.options.concurrency ?? 1;
@@ -307,7 +308,7 @@ const E06: ExperimentDefinition = {
   criteria: ({ metrics: m }) => [
     crit('all-rolled-back', 'Every transaction ends ROLLED_BACK', m.totalRequests, m.rolledBackTransactions),
     crit('auth-failed', 'Authorization failure recorded for every transaction', m.totalRequests, m.payment.authorizationFailed),
-    crit('no-provider-calls', 'No provider operation was attempted', 0, Object.values(m.latency.providerOpMs).reduce((s, x) => s + x.count, 0)),
+    crit('three-reserve-calls', 'All three reservations succeeded before authorization failed', 3 * m.totalRequests, opCount(m, 'RESERVE_SUCCEEDED')),
     crit('locks-released', 'All locks released', [3 * m.totalRequests, 0], [m.releasedReservations, m.confirmedReservations])
   ]
 };
@@ -334,6 +335,7 @@ const E07: ExperimentDefinition = {
   criteria: ({ metrics: m }) => [
     crit('all-rolled-back', 'Every transaction ends ROLLED_BACK', m.totalRequests, m.rolledBackTransactions),
     crit('capture-failed', 'Capture failure recorded; nothing captured', [m.totalRequests, 0], [m.payment.captureFailed, m.payment.captured]),
+    crit('capture-failure-voided-not-refunded', 'Failed capture is voided rather than misreported as a refund', [m.totalRequests, 0], [m.payment.voided, m.payment.refunded]),
     crit('all-compensated', 'All three reservations compensated', 3 * m.totalRequests, m.compensationsSucceeded),
     crit('no-held-capacity', 'No CONFIRMED locks remain', 0, m.confirmedReservations)
   ]
@@ -360,7 +362,7 @@ const E08: ExperimentDefinition = {
         const body = requestBody(set, THREE, extra);
         let first: any = null;
         for (let d = 0; d < dups; d++) {
-          const res = await postTransaction(ctx.app, body, key);
+          const res = await postTransaction(ctx.app, body, key, ctx.authToken);
           if (d === 0) first = res.body;
           else {
             replayResponses++;
@@ -378,7 +380,7 @@ const E08: ExperimentDefinition = {
     for (let k = 0; k < keys; k++) {
       const key = ctx.key('duplicate-success', k);
       const body = { ...requestBody(set, THREE), items: itemsFor(set, THREE, 2) };
-      mismatch.push(await buildTrialRecord({ variant: 'payload-mismatch', trial: k, idempotencyKey: key }, await postTransaction(ctx.app, body, key)));
+      mismatch.push(await buildTrialRecord({ variant: 'payload-mismatch', trial: k, idempotencyKey: key }, await postTransaction(ctx.app, body, key, ctx.authToken)));
     }
     runs.push({ variant: 'payload-mismatch', trials: mismatch, wallClockMs: performance.now() - started, concurrency: 1, observedMaxInFlight: 1 });
     return {
@@ -422,7 +424,7 @@ const E09: ExperimentDefinition = {
       for (let g = 0; g < groups; g++) {
         const key = ctx.key(variant, g);
         const body = requestBody(set, THREE);
-        const outcome = await runWithConcurrency(c, c, i => recordTrial(ctx.app, { variant, trial: g * c + i, body, idempotencyKey: key }));
+        const outcome = await runWithConcurrency(c, c, i => recordTrial(ctx.app, { variant, trial: g * c + i, body, idempotencyKey: key, authToken: ctx.authToken }));
         wall += outcome.wallClockMs;
         maxInFlight = Math.max(maxInFlight, outcome.observedMaxInFlight);
         if (new Set(outcome.results.map(t => t.transactionId)).size === 1 && outcome.results[0].transactionId) consistent++;
@@ -587,7 +589,7 @@ const E13: ExperimentDefinition = {
     const started = performance.now();
     for (let i = 0; i < trials; i++) {
       const tight = await ctx.newResources(1);
-      pressure.push(await recordTrial(ctx.app, { variant: 'capacity-pressure', trial: i, body: requestBody(tight, THREE), idempotencyKey: ctx.key('cap', i) }));
+      pressure.push(await recordTrial(ctx.app, { variant: 'capacity-pressure', trial: i, body: requestBody(tight, THREE), idempotencyKey: ctx.key('cap', i), authToken: ctx.authToken }));
     }
     runs.push({ variant: 'capacity-pressure', trials: pressure, wallClockMs: performance.now() - started, concurrency: 1, observedMaxInFlight: 1 });
 
@@ -638,7 +640,7 @@ const RECOVERY_CONDITIONS: Record<string, RecoveryCondition> = {
   'allocation-rejected': { expected: 'MANUAL_OPERATOR_REVIEW', rule: 'non-transient allocation rejection (conservative fallback)', extra: failAt('transport', 'Allocation refused: sold out') },
   ambiguous: { expected: 'MANUAL_OPERATOR_REVIEW', rule: 'ambiguous error (conservative fallback)', extra: failAt('transport', 'Unexpected supplier response code 418') },
   'compensation-failure': { expected: 'MANUAL_OPERATOR_REVIEW', rule: 'compensation failed + unresolved lock', extra: { failureSimulation: { reserve: { transport: injected('transport', 'reserve') }, cancel: { flight: injected('flight', 'cancellation') } } } },
-  'refund-failure': { expected: 'MANUAL_OPERATOR_REVIEW', rule: 'payment refund failed', extra: { ...failAt('transport', injected('transport', 'reserve')), paymentFailureSimulation: { refund: 'experiment: refund declined' } } }
+  'refund-failure': { expected: 'MANUAL_OPERATOR_REVIEW', rule: 'payment refund failed', extra: { failureSimulation: { confirm: { transport: injected('transport', 'confirm') } }, paymentFailureSimulation: { refund: 'experiment: refund declined' } } }
 };
 
 const E14: ExperimentDefinition = {

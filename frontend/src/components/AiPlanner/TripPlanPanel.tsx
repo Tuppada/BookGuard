@@ -5,17 +5,32 @@ import { TripState, formatDate, formatInr } from './chatTypes';
 type HistoricalFareSummary = { observations: number; average_price_inr: number; min_price_inr: number; max_price_inr: number; first_travel_date: string; last_travel_date: string; source: string };
 
 const TIER_LABEL = { budget: 'Budget', medium: 'Mid-range', luxury: 'Luxury' } as const;
+const DESTINATION_OPTIONS = ['Goa', 'Manali', 'Hyderabad', 'Jaipur', 'Kerala', 'Bengaluru', 'Delhi'];
+const ORIGIN_OPTIONS = ['Bengaluru', 'Delhi', 'Mumbai', 'Hyderabad', 'Chennai', 'Kochi', 'Jaipur', 'Goa', 'Mangaluru'];
+
+const editControlStyle: React.CSSProperties = {
+  minWidth: 0,
+  maxWidth: 150,
+  background: 'rgba(15,23,42,.75)',
+  border: '1px solid rgba(56,189,248,.45)',
+  borderRadius: 6,
+  color: '#f8fafc',
+  padding: '4px 6px',
+  fontSize: '0.78rem'
+};
 
 export function TripPlanPanel({
   trip,
   onReset,
   busy,
-  onAction
+  onAction,
+  onEdit
 }: {
   trip: TripState | null;
   onReset: () => void;
   busy: boolean;
   onAction?: (action: PlannerAction, target: PlannerTarget, itemId?: string, mode?: string) => void;
+  onEdit?: (field: 'destination' | 'origin' | 'date' | 'duration' | 'travellers', value: string) => void;
 }) {
   const t = trip;
   const [historicalFare, setHistoricalFare] = useState<HistoricalFareSummary | null>(null);
@@ -41,11 +56,71 @@ export function TripPlanPanel({
       </div>
 
       <dl className="trip-rows">
-        <dt>Destination</dt><dd>{t?.destination?.name ?? dash}</dd>
-        <dt>From</dt><dd>{t?.origin?.name ?? dash}</dd>
-        <dt>Dates</dt><dd>{t?.startDate ? formatDate(t.startDate) : dash}</dd>
-        <dt>Duration</dt><dd>{t?.durationDays ? `${t.durationDays} Day${t.durationDays > 1 ? 's' : ''}` : dash}</dd>
-        <dt>Travellers</dt><dd>{t?.travellers ?? dash}</dd>
+        <dt>Destination</dt>
+        <dd>
+          <select
+            aria-label="Edit destination"
+            style={editControlStyle}
+            value={t?.destination?.name ?? ''}
+            disabled={busy || !onEdit}
+            onChange={e => onEdit?.('destination', e.target.value)}
+          >
+            <option value="" disabled>Select destination</option>
+            {DESTINATION_OPTIONS.map(name => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </dd>
+        <dt>From</dt>
+        <dd>
+          <select
+            aria-label="Edit starting city"
+            style={editControlStyle}
+            value={t?.origin?.name ?? ''}
+            disabled={busy || !onEdit}
+            onChange={e => onEdit?.('origin', e.target.value)}
+          >
+            <option value="" disabled>Select starting city</option>
+            {ORIGIN_OPTIONS.map(name => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </dd>
+        <dt>Dates</dt>
+        <dd>
+          <input
+            aria-label="Edit travel date"
+            type="date"
+            style={editControlStyle}
+            value={t?.startDate ?? ''}
+            disabled={busy || !onEdit}
+            onChange={e => e.target.value && onEdit?.('date', e.target.value)}
+          />
+        </dd>
+        <dt>Duration</dt>
+        <dd>
+          <input
+            aria-label="Edit trip duration"
+            type="number"
+            min={1}
+            max={21}
+            style={{ ...editControlStyle, maxWidth: 90 }}
+            value={t?.durationDays ?? ''}
+            placeholder="Days"
+            disabled={busy || !onEdit}
+            onChange={e => e.target.value && onEdit?.('duration', e.target.value)}
+          />
+        </dd>
+        <dt>Travellers</dt>
+        <dd>
+          <input
+            aria-label="Edit travellers"
+            type="number"
+            min={1}
+            max={20}
+            style={{ ...editControlStyle, maxWidth: 90 }}
+            value={t?.travellers ?? ''}
+            placeholder="People"
+            disabled={busy || !onEdit}
+            onChange={e => e.target.value && onEdit?.('travellers', e.target.value)}
+          />
+        </dd>
         <dt>Budget</dt><dd>{t?.budget ? `${TIER_LABEL[t.budget.tier]}${t.budget.amountInr ? ` (${formatInr(t.budget.amountInr)})` : ''}` : t?.status === 'PLANNED' ? 'Mid-range (default)' : dash}</dd>
         <dt>Priority</dt>
         <dd>

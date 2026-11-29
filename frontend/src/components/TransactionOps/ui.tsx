@@ -92,3 +92,7 @@ export function formatTime(iso: string | null, withDate = false): string {
 export function humanize(code: string): string {
   return code.replace(/_/g, ' ').toLowerCase().replace(/^\w/, c => c.toUpperCase());
 }
+
+export function formatInr(amount: number): string {
+  return `₹${Math.round(amount).toLocaleString('en-IN')}`;
+}

@@ -89,7 +89,7 @@ export async function getDemoScenarioCatalog(): Promise<DemoScenario[]> {
       description: 'All three providers reserve and confirm; payment is authorized and captured.',
       expectedState: 'COMPLETED',
       source: 'FailureScenarios.scenarioC',
-      request: { ...base, failureSimulation: FailureScenarioSimulations.scenarioC }
+      request: { ...base }
     },
     {
       id: 'PROVIDER_FAILURE_ROLLBACK',

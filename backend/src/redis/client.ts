@@ -8,6 +8,7 @@ export interface RedisStoreInterface {
   ttl(key: string): Promise<number>;
   keys(pattern: string): Promise<string[]>;
   onExpiry(callback: (expiredKey: string) => void): void;
+  close(): Promise<void>;
 }
 
 class InMemoryRedisStore implements RedisStoreInterface {
@@ -84,6 +85,11 @@ class InMemoryRedisStore implements RedisStoreInterface {
     }
   }
 
+  async close(): Promise<void> {
+    if (this.sweeperTimer) clearInterval(this.sweeperTimer);
+    this.sweeperTimer = null;
+  }
+
   private sweepExpiredKeys(): void {
     const now = Date.now();
     for (const [key, entry] of this.store.entries()) {
@@ -108,7 +114,7 @@ export async function initRedis(): Promise<RedisStoreInterface> {
       await nativeRedis.ping();
       console.log('[Redis] Connected to native Redis server.');
 
-      // Adapter wrapper for native Redis
+      let subscription: Redis | null = null;
       const wrapper: RedisStoreInterface = {
         set: (key, val, mode, duration) => nativeRedis.set(key, val, mode as any, duration as any),
         get: (key) => nativeRedis.get(key),
@@ -117,9 +123,15 @@ export async function initRedis(): Promise<RedisStoreInterface> {
         keys: (pattern) => nativeRedis.keys(pattern),
         onExpiry: (callback) => {
           // Native subscriber for keyspace events
-          const sub = new Redis(config.redisUrl);
-          sub.psubscribe('__keyevent@0__:expired');
-          sub.on('pmessage', (_pattern, _channel, expiredKey) => callback(expiredKey));
+          subscription = new Redis(config.redisUrl);
+          subscription.psubscribe('__keyevent@0__:expired');
+          subscription.on('pmessage', (_pattern, _channel, expiredKey) => callback(expiredKey));
+        },
+        close: async () => {
+          await Promise.all([
+            subscription?.quit().catch(() => undefined),
+            nativeRedis.quit().catch(() => undefined)
+          ]);
         }
       };
       redisClient = wrapper;
@@ -139,4 +151,11 @@ export function getRedis(): RedisStoreInterface {
     throw new Error('[Redis] Redis client not initialized');
   }
   return redisClient;
+}
+
+export async function closeRedis(): Promise<void> {
+  if (redisClient) {
+    await redisClient.close();
+  }
+  redisClient = null;
 }

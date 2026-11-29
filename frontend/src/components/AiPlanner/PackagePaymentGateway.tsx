@@ -6,11 +6,14 @@ import {
 } from 'lucide-react';
 import { TripState, formatInr } from './chatTypes';
 import { releaseHold, confirmBooking, getBookingStatus } from '../../services/api';
+import { getStoredUser } from '../../services/auth';
 
 export type PackagePaymentStage = 'details' | 'payment' | 'processing' | 'success' | 'cancelled' | 'expired';
 
 export interface PackageHoldInfo {
   bookingId?: string;
+  /** Every inventory hold in the package (transport + hotel); all are confirmed or released together. */
+  bookingIds?: string[];
   holdId?: string;
   expiresAt: string;
   totalAmountInr: number;
@@ -44,10 +47,15 @@ interface Props {
   onSuccess: (customerDetails: CustomerDetails, paymentInfo: { method: string; ref: string; paidAt: string }) => void;
   onExpired: () => void;
   onCancelled: () => void;
+  /** Re-reserves the package for a new number of travellers (releases the old holds first). */
+  onChangeTravellers?: (n: number) => Promise<void>;
   timerSeconds?: number;
 }
 
 const PAYMENT_TTL_SECONDS = 60;
+
+const holdIdsOf = (h: PackageHoldInfo | null): string[] =>
+  h ? Array.from(new Set([...(h.bookingIds ?? []), ...(h.bookingId ? [h.bookingId] : [])])) : [];
 
 const MODE_ICON: Record<string, string> = { flight: '✈️', train: '🚆', bus: '🚌' };
 
@@ -59,6 +67,7 @@ export const PackagePaymentGateway: React.FC<Props> = ({
   onSuccess,
   onExpired,
   onCancelled,
+  onChangeTravellers,
   timerSeconds = PAYMENT_TTL_SECONDS
 }) => {
   const [stage, setStage] = useState<PackagePaymentStage>('details');
@@ -121,14 +130,30 @@ export const PackagePaymentGateway: React.FC<Props> = ({
   }, [open, hold, timerSeconds, onExpired]);
 
   // Customer details form state
-  const [fullName, setFullName] = useState('Priya Sharma');
-  const [email, setEmail] = useState('priya.sharma@gmail.com');
+  const [fullName, setFullName] = useState(getStoredUser()?.name ?? 'Priya Sharma');
+  const [email, setEmail] = useState(getStoredUser()?.email ?? 'priya.sharma@gmail.com');
   const [phone, setPhone] = useState('+91 98765 43210');
   const [age, setAge] = useState('28');
   const [gender, setGender] = useState<CustomerDetails['gender']>('Female');
   const [address, setAddress] = useState('42, Residency Road, Bengaluru, Karnataka 560025');
   const [idType, setIdType] = useState<CustomerDetails['idType']>('Aadhaar Card');
   const [idNumber, setIdNumber] = useState('XXXX-XXXX-4091');
+
+  // Co-travellers (traveller 1 is the form above); one entry per extra person in the package.
+  type Extra = { name: string; age: string; gender: string; idType: string; idNumber: string };
+  const blankExtra = (): Extra => ({ name: '', age: '', gender: 'Female', idType: 'Aadhaar Card', idNumber: '' });
+  const [extras, setExtras] = useState<Extra[]>([]);
+  const [changingTravellers, setChangingTravellers] = useState(false);
+  const updateExtra = (i: number, patch: Partial<Extra>) => setExtras(prev => prev.map((x, idx) => (idx === i ? { ...x, ...patch } : x)));
+  const peopleCount = trip.travellers ?? 1;
+  useEffect(() => {
+    setExtras(prev => Array.from({ length: Math.max(0, peopleCount - 1) }, (_, i) => prev[i] ?? blankExtra()));
+  }, [peopleCount]);
+  const changeTravellers = async (n: number) => {
+    if (!onChangeTravellers || changingTravellers || n < 1 || n > 6) return;
+    setChangingTravellers(true);
+    try { await onChangeTravellers(n); } finally { setChangingTravellers(false); }
+  };
 
   // Payment state
   const [paymentMethod, setPaymentMethod] = useState<'wallet' | 'upi_qr' | 'upi_id' | 'card' | 'netbanking'>('upi_qr');
@@ -169,8 +194,14 @@ export const PackagePaymentGateway: React.FC<Props> = ({
   const addressError = address.trim().length < 10 ? 'Please enter a complete address (minimum 10 chars).' : '';
   const idNumberError = idNumber.trim().length < 6 ? 'ID number must be at least 6 characters.' : '';
 
+  const extraErrors = extras.map(x => ({
+    name: x.name.trim().length === 0 ? 'Full name is required.' : !/^[A-Za-z][A-Za-z .'-]*$/.test(x.name.trim()) ? 'Name must contain letters only.' : '',
+    age: x.age.trim().length === 0 ? '' : (!/^\d+$/.test(x.age.trim()) || Number(x.age) < 1 || Number(x.age) > 120) ? 'Age must be 1-120.' : '',
+    idNumber: x.idNumber.trim().length < 6 ? 'ID number must be at least 6 characters.' : ''
+  }));
   const detailsValid =
-    !fullNameError && !emailError && !phoneError && !ageError && !addressError && !idNumberError;
+    !fullNameError && !emailError && !phoneError && !ageError && !addressError && !idNumberError &&
+    extraErrors.every(e => !e.name && !e.age && !e.idNumber);
 
   const cardNumberDigits = cardNumber.replace(/\s/g, '');
   const cardNumberError = cardNumberDigits.length === 0
@@ -215,9 +246,7 @@ export const PackagePaymentGateway: React.FC<Props> = ({
     if (!canAct || paymentHandled.current) return;
     paymentHandled.current = true;
     setStage('cancelled');
-    if (hold?.bookingId) {
-      try { await releaseHold(hold.bookingId, 'Customer cancelled payment'); } catch { /* ignore */ }
-    }
+    await Promise.all(holdIdsOf(hold).map(id => releaseHold(id, 'Customer cancelled payment').catch(() => undefined)));
     void onCancelled();
   };
 
@@ -226,9 +255,7 @@ export const PackagePaymentGateway: React.FC<Props> = ({
     paymentHandled.current = true;
     setStage('cancelled');
     setErrorMessage('Payment was declined by the provider. Inventory hold is being released.');
-    if (hold?.bookingId) {
-      try { await releaseHold(hold.bookingId, 'Demo payment failure'); } catch { /* ignore */ }
-    }
+    await Promise.all(holdIdsOf(hold).map(id => releaseHold(id, 'Demo payment failure').catch(() => undefined)));
     void onCancelled();
   };
 
@@ -273,17 +300,22 @@ export const PackagePaymentGateway: React.FC<Props> = ({
     };
 
     // If we have a booking id for the package, try confirmBooking to mark it confirmed
-    if (hold?.bookingId) {
-      try {
-        await confirmBooking(
-          hold.bookingId,
-          customer.fullName,
-          `idem_pkg_${hold.bookingId}`,
-          'en',
-          customer,
-          { method: methodLabel, amount: payable, transactionRef: txnRef, paidAt }
-        );
-      } catch { /* ignore: demo still succeeds */ }
+    const confirmResults = await Promise.all(holdIdsOf(hold).map(id =>
+      confirmBooking(id, customer.fullName, `idem_pkg_${id}`, 'en',
+        { ...customer, name: customer.fullName, passengers: [
+          { name: customer.fullName, age: customer.age, gender: customer.gender, idType: customer.idType, idNumber: customer.idNumber, seatPreference: 'Window Seat' },
+          ...extras.map(x => ({ name: x.name.trim(), age: x.age.trim(), gender: x.gender, idType: x.idType, idNumber: x.idNumber.trim(), seatPreference: 'Window Seat' }))
+        ], quantity: peopleCount },
+        { method: methodLabel, amount: payable, transactionRef: txnRef, paidAt })
+        .then(r => r.ok, () => false)
+    ));
+    if (confirmResults.some(ok => !ok)) {
+      // A hold lapsed or was rejected: give back whatever did get held and tell the customer.
+      await Promise.all(holdIdsOf(hold).map(id => releaseHold(id, 'Package confirmation failed').catch(() => undefined)));
+      setStage('expired');
+      setExpiryMessage('Part of your package could not be confirmed (hold expired). Held inventory was returned; please reserve again.');
+      onExpired();
+      return;
     }
 
     setProcessingMessage('Payment successful. Issuing booking confirmation…');
@@ -491,6 +523,24 @@ export const PackagePaymentGateway: React.FC<Props> = ({
                   {hold?.bookingId && <div style={{ color: '#cbd5e1' }}>Ref: <code style={{ fontSize: '0.75rem' }}>{hold.bookingId.slice(0, 14)}…</code></div>}
                 </div>
 
+                {onChangeTravellers && (
+                  <div data-testid="traveller-stepper" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '10px 14px', borderRadius: 10, background: 'rgba(56,189,248,0.07)', border: '1px solid rgba(56,189,248,0.25)' }}>
+                    <div>
+                      <div style={{ color: '#f8fafc', fontWeight: 800, fontSize: '0.88rem' }}>Number of travellers</div>
+                      <div style={{ color: '#94a3b8', fontSize: '0.74rem' }}>Changing this re-reserves the package for the new group (new 1-minute timer).</div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <button type="button" aria-label="Fewer travellers" disabled={changingTravellers || peopleCount <= 1 || !canAct} onClick={() => void changeTravellers(peopleCount - 1)}
+                        style={{ width: 34, height: 34, borderRadius: 8, border: '1px solid rgba(255,255,255,0.2)', background: 'transparent', color: '#f8fafc', fontSize: '1.1rem', cursor: 'pointer' }}>−</button>
+                      <span style={{ minWidth: 34, textAlign: 'center', color: '#f8fafc', fontWeight: 900, fontSize: '1.1rem' }}>{changingTravellers ? '…' : peopleCount}</span>
+                      <button type="button" aria-label="More travellers" disabled={changingTravellers || peopleCount >= 6 || !canAct} onClick={() => void changeTravellers(peopleCount + 1)}
+                        style={{ width: 34, height: 34, borderRadius: 8, border: '1px solid rgba(255,255,255,0.2)', background: 'transparent', color: '#f8fafc', fontSize: '1.1rem', cursor: 'pointer' }}>+</button>
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ color: '#38bdf8', fontWeight: 800, fontSize: '0.85rem' }}>Traveller 1 of {peopleCount} · primary contact</div>
+
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
                   <div style={{ gridColumn: '1 / -1' }}>
                     <label style={lbl}>Full Name (as per Govt ID) *</label>
@@ -540,6 +590,41 @@ export const PackagePaymentGateway: React.FC<Props> = ({
                     {idNumberError && <Err>{idNumberError}</Err>}
                   </div>
                 </div>
+
+                {extras.map((x, i) => (
+                  <fieldset key={i} data-testid={`co-traveller-${i + 2}`} style={{ border: '1px solid rgba(255,255,255,0.08)', borderRadius: 14, padding: '12px 14px', margin: 0 }}>
+                    <legend style={{ color: '#38bdf8', fontWeight: 800, fontSize: '0.85rem', padding: '0 8px' }}>Traveller {i + 2} of {peopleCount}</legend>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                      <div style={{ gridColumn: '1 / -1' }}>
+                        <label style={lbl}>Full Name (as per Govt ID) *</label>
+                        <input type="text" required value={x.name} onChange={e => updateExtra(i, { name: e.target.value })} aria-invalid={!!extraErrors[i].name} style={inp(extraErrors[i].name)} />
+                        {extraErrors[i].name && <Err>{extraErrors[i].name}</Err>}
+                      </div>
+                      <div>
+                        <label style={lbl}>Age</label>
+                        <input type="number" value={x.age} onChange={e => updateExtra(i, { age: e.target.value })} aria-invalid={!!extraErrors[i].age} style={inp(extraErrors[i].age)} />
+                        {extraErrors[i].age && <Err>{extraErrors[i].age}</Err>}
+                      </div>
+                      <div>
+                        <label style={lbl}>Gender</label>
+                        <select value={x.gender} onChange={e => updateExtra(i, { gender: e.target.value })} style={inp()}>
+                          <option>Female</option><option>Male</option><option>Other</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label style={lbl}>Govt ID Type</label>
+                        <select value={x.idType} onChange={e => updateExtra(i, { idType: e.target.value })} style={inp()}>
+                          <option>Aadhaar Card</option><option>Passport</option><option>Voter ID</option><option>Driving License</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label style={lbl}>ID Number *</label>
+                        <input type="text" required value={x.idNumber} onChange={e => updateExtra(i, { idNumber: e.target.value })} aria-invalid={!!extraErrors[i].idNumber} style={inp(extraErrors[i].idNumber)} />
+                        {extraErrors[i].idNumber && <Err>{extraErrors[i].idNumber}</Err>}
+                      </div>
+                    </div>
+                  </fieldset>
+                ))}
 
                 <button
                   type="submit"

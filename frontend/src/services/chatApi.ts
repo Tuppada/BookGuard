@@ -48,6 +48,10 @@ export type PlannerTarget = 'hotel' | 'transport' | 'place' | 'itinerary' | 'tri
 export const chatApi = {
   status: () => request<{ aiMode: 'llm' | 'demo'; model: string | null; demoDataNotice: string }>('GET', '/api/chat/status'),
   usage: () => request<{ success: boolean; usage: { calls: number; callsWithUsage: number; inputTokens: number; outputTokens: number; totalTokens: number; provider: string; note: string } }>('GET', '/api/chat/usage'),
+  controlStatus: () => request<{ success: boolean; stopped: boolean; activeRuns: number }>('GET', '/api/control/status'),
+  stop: () => request<{ success: boolean; stopped: boolean; cancelledRuns: number }>('POST', '/api/control/stop'),
+  resume: () => request<{ success: boolean; stopped: boolean; cancelledRuns: number }>('POST', '/api/control/resume'),
+  trace: (sessionId: string) => request<{ success: boolean; sessionId: string; trace: Array<{ id: string; at: string; level: 'info' | 'decision' | 'tool' | 'warning'; event: string; details: Record<string, unknown> }> }>('GET', `/api/chat/session/${encodeURIComponent(sessionId)}/trace`),
 
   send: (sessionId: string | null, message: string) =>
     request<ChatTurn>('POST', '/api/chat', { sessionId, message }),

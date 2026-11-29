@@ -8,6 +8,7 @@ export interface SubmitOptions {
   trial: number;
   body: Record<string, unknown>;
   idempotencyKey: string | null;
+  authToken?: string;
 }
 
 export interface ApiResponse {
@@ -17,13 +18,21 @@ export interface ApiResponse {
 }
 
 /** Submits through the real Fastify route (validation, idempotency, payment, saga) without network I/O. */
-export async function postTransaction(app: FastifyInstance, body: unknown, idempotencyKey: string | null): Promise<ApiResponse> {
+export async function postTransaction(
+  app: FastifyInstance,
+  body: unknown,
+  idempotencyKey: string | null,
+  authToken?: string
+): Promise<ApiResponse> {
   const started = performance.now();
+  const headers: Record<string, string> = {};
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+  if (authToken) headers.Authorization = `Bearer ${authToken}`;
   const res = await app.inject({
     method: 'POST',
     url: '/api/transactions',
     payload: body as any,
-    headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}
+    headers
   });
   const endToEndMs = performance.now() - started;
   let parsed: any = null;
@@ -101,7 +110,7 @@ export function paymentFromEvents(details: Details): TrialRecord['payment'] {
 }
 
 export async function recordTrial(app: FastifyInstance, options: SubmitOptions): Promise<TrialRecord> {
-  const response = await postTransaction(app, options.body, options.idempotencyKey);
+  const response = await postTransaction(app, options.body, options.idempotencyKey, options.authToken);
   return buildTrialRecord(options, response);
 }
 

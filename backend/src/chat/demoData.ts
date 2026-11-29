@@ -29,6 +29,7 @@ export interface City {
 
 export const ORIGIN_CITIES: City[] = [
   { code: 'BLR', name: 'Bengaluru', aliases: ['bengaluru', 'bangalore', 'blr'] },
+  { code: 'IXE', name: 'Mangaluru', aliases: ['mangaluru', 'mangalore', 'ixe'] },
   { code: 'DEL', name: 'Delhi', aliases: ['delhi', 'new delhi', 'del', 'ncr', 'gurgaon', 'gurugram', 'noida'] },
   { code: 'BOM', name: 'Mumbai', aliases: ['mumbai', 'bombay', 'bom'] },
   { code: 'HYD', name: 'Hyderabad', aliases: ['hyderabad', 'hyd', 'secunderabad'] },
@@ -66,6 +67,44 @@ const demoHotel = (
 ): HotelOption => ({ id, name, tier, pricePerNight, rating, area, amenities, inventoryId: null, source: 'demo' });
 
 export const DESTINATIONS: Destination[] = [
+  {
+    id: 'bengaluru',
+    name: 'Bengaluru',
+    code: 'BLR',
+    state: 'Karnataka',
+    aliases: ['bengaluru', 'bangalore'],
+    summary: 'Gardens, technology districts, food and South Indian culture.',
+    idealDays: 3,
+    places: [
+      place('blr-cubbon', 'Cubbon Park', 'Central Bengaluru', ['nature', 'heritage'], 0, 2, 'Large green park in central Bengaluru.'),
+      place('blr-palace', 'Bangalore Palace', 'Sadashivanagar', ['heritage', 'culture'], 230, 2, 'Tudor-style royal palace.'),
+      place('blr-lalbagh', 'Lalbagh Botanical Garden', 'South Bengaluru', ['nature', 'photography'], 25, 2, 'Historic botanical garden.'),
+      place('blr-indiranagar', 'Indiranagar & Church Street', 'Central Bengaluru', ['food', 'shopping', 'nightlife'], 0, 3, 'Popular cafes, shopping and nightlife.')
+    ],
+    demoHotels: [
+      demoHotel('demo-blr-budget-01', 'Indiranagar Backpackers (Demo)', 'budget', 1800, 4.1, 'Indiranagar', ['Wi-Fi', 'Cafe']),
+      demoHotel('demo-blr-mid-01', 'Central Bengaluru Hotel (Demo)', 'medium', 4200, 4.3, 'MG Road', ['Breakfast', 'Wi-Fi', 'Gym'])
+    ]
+  },
+  {
+    id: 'delhi',
+    name: 'Delhi',
+    code: 'DEL',
+    state: 'Delhi',
+    aliases: ['delhi', 'new delhi', 'ncr'],
+    summary: 'Monuments, museums, markets and diverse cuisine.',
+    idealDays: 3,
+    places: [
+      place('del-redfort', 'Red Fort', 'Old Delhi', ['heritage'], 35, 2, 'Mughal fort and UNESCO World Heritage site.'),
+      place('del-qutub', 'Qutub Minar', 'South Delhi', ['heritage'], 35, 2, 'Medieval victory tower.'),
+      place('del-india-gate', 'India Gate & Central Vista', 'Central Delhi', ['heritage', 'views'], 0, 2, 'Landmark war memorial and public promenade.'),
+      place('del-chandni', 'Chandni Chowk', 'Old Delhi', ['food', 'shopping', 'culture'], 0, 3, 'Historic market and street-food district.')
+    ],
+    demoHotels: [
+      demoHotel('demo-del-budget-01', 'Paharganj Backpackers (Demo)', 'budget', 1600, 4.0, 'Paharganj', ['Wi-Fi', 'Cafe']),
+      demoHotel('demo-del-mid-01', 'Connaught Central Hotel (Demo)', 'medium', 4300, 4.4, 'Connaught Place', ['Breakfast', 'Wi-Fi', 'Gym'])
+    ]
+  },
   {
     id: 'goa',
     name: 'Goa',

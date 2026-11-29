@@ -1,14 +1,16 @@
 import React from 'react';
-import { ShieldCheck, Globe, Database, Activity } from 'lucide-react';
+import { ShieldCheck, Globe, Activity } from 'lucide-react';
 import { Language, translate } from '../i18n';
 
 interface NavbarProps {
-  currentView: 'trip_guide' | 'ai_planner' | 'data_catalog' | 'my_trips' | 'sentinel' | 'plugin_sdk' | 'ops' | 'tx_ops' | 'demo';
-  setCurrentView: (view: 'trip_guide' | 'ai_planner' | 'data_catalog' | 'my_trips' | 'sentinel' | 'plugin_sdk' | 'ops' | 'tx_ops' | 'demo') => void;
+  currentView: 'trip_guide' | 'ai_planner' | 'my_trips' | 'sentinel' | 'plugin_sdk' | 'ops' | 'tx_ops' | 'demo' | 'inventory';
+  setCurrentView: (view: 'trip_guide' | 'ai_planner' | 'my_trips' | 'sentinel' | 'plugin_sdk' | 'ops' | 'tx_ops' | 'demo' | 'inventory') => void;
   lang: Language;
   setLang: (lang: Language) => void;
   oversoldCount: number;
   duplicateCount: number;
+  user?: { username: string; name: string; role?: 'customer' | 'operator' };
+  onLogout?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -17,7 +19,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   lang,
   setLang,
   oversoldCount,
-  duplicateCount
+  duplicateCount,
+  user,
+  onLogout
 }) => {
   return (
     <header style={{
@@ -88,6 +92,34 @@ export const Navbar: React.FC<NavbarProps> = ({
           maxWidth: '100%'
         }}>
           <button
+            id="nav-trip-guide"
+            onClick={() => setCurrentView('trip_guide')}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 6, padding: '8px 14px', borderRadius: 8,
+              border: 'none', background: currentView === 'trip_guide' ? 'linear-gradient(135deg, #0ea5e9, #2563eb)' : 'transparent',
+              color: currentView === 'trip_guide' ? '#FFFFFF' : '#94A3B8', fontWeight: 700, fontSize: '0.84rem',
+              cursor: 'pointer', transition: 'all 0.18s'
+            }}
+          >
+            <span>🔎</span>
+            <span>Search & Book</span>
+          </button>
+
+          <button
+            id="nav-inventory"
+            onClick={() => setCurrentView('inventory')}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 6, padding: '8px 14px', borderRadius: 8,
+              border: 'none', background: currentView === 'inventory' ? 'linear-gradient(135deg, #0ea5e9, #2563eb)' : 'transparent',
+              color: currentView === 'inventory' ? '#FFFFFF' : '#94A3B8', fontWeight: 700, fontSize: '0.84rem',
+              cursor: 'pointer', transition: 'all 0.18s'
+            }}
+          >
+            <span>📦</span>
+            <span>Inventory</span>
+          </button>
+
+          <button
             id="nav-ai-planner"
             onClick={() => setCurrentView('ai_planner')}
             style={{
@@ -107,20 +139,6 @@ export const Navbar: React.FC<NavbarProps> = ({
           >
             <span>🤖</span>
             <span>AI Planner</span>
-          </button>
-
-          <button
-            id="nav-data-catalog"
-            onClick={() => setCurrentView('data_catalog')}
-            style={{
-              display: 'flex', alignItems: 'center', gap: 6, padding: '8px 14px', borderRadius: 8,
-              border: 'none', background: currentView === 'data_catalog' ? 'linear-gradient(135deg, #0ea5e9, #2563eb)' : 'transparent',
-              color: currentView === 'data_catalog' ? '#FFFFFF' : '#94A3B8', fontWeight: 700, fontSize: '0.84rem',
-              cursor: 'pointer', transition: 'all 0.18s'
-            }}
-          >
-            <Database size={15} />
-            <span>Data Library</span>
           </button>
 
           <button
@@ -217,6 +235,32 @@ export const Navbar: React.FC<NavbarProps> = ({
             border: '1.5px solid rgba(59, 130, 246, 0.35)',
             boxShadow: '0 2px 8px rgba(0,0,0,0.2)'
           }}>
+            {user && (
+              <div data-testid="user-chip" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '0 8px 0 4px', marginRight: 4, borderRight: '1px solid rgba(255,255,255,0.12)' }}>
+                <span data-no-translate style={{ color: '#f8fafc', fontWeight: 800, fontSize: '0.82rem' }} title={user.name}>👤 {user.username}</span>
+                {user.role && (
+                  <span style={{
+                    fontSize: '0.68rem',
+                    fontWeight: 800,
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                    padding: '2px 7px',
+                    borderRadius: 999,
+                    background: user.role === 'operator' ? 'rgba(16,185,129,0.2)' : 'rgba(56,189,248,0.16)',
+                    color: user.role === 'operator' ? '#34d399' : '#7dd3fc',
+                    border: `1px solid ${user.role === 'operator' ? 'rgba(16,185,129,0.45)' : 'rgba(56,189,248,0.35)'}`
+                  }}>
+                    {user.role}
+                  </span>
+                )}
+                {onLogout && (
+                  <button id="logout-btn" onClick={onLogout}
+                    style={{ background: 'transparent', border: '1px solid rgba(248,113,113,0.5)', color: '#fca5a5', borderRadius: 7, padding: '3px 9px', fontSize: '0.74rem', fontWeight: 700, cursor: 'pointer' }}>
+                    Logout
+                  </button>
+                )}
+              </div>
+            )}
             <div style={{ padding: '0 6px', display: 'flex', alignItems: 'center' }}>
               <Globe size={15} color="#60A5FA" />
             </div>

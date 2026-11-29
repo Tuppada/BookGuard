@@ -17,6 +17,8 @@
  */
 import crypto from 'crypto';
 import { query } from '../db/client.js';
+import { config } from '../config.js';
+import { currentUserId } from '../auth/session.js';
 import { holdInventory, getBookingStatus } from '../booking/engine.js';
 import { isBookingError } from '../booking/errors.js';
 import type { HotelOption, TransportOption, TripState } from './types.js';
@@ -24,7 +26,7 @@ import { addDaysIso, nightsFor, roomsFor } from './planner.js';
 
 export const DEMO_TRAVELLER_ID = process.env.CHAT_DEMO_TRAVELLER_ID || 'traveller_priya';
 const ENGINE_MAX_UNITS = 6;
-const HOLD_TTL_SECONDS = 45;
+const HOLD_TTL_SECONDS = config.checkoutHoldTtlSeconds;
 
 export interface HotelBookingRequest {
   type: 'hotel_booking';
@@ -237,7 +239,7 @@ const bookguardInventoryModule: BookingModule = async req => {
   }
   try {
     const { hold } = await holdInventory({
-      travellerId: DEMO_TRAVELLER_ID,
+      travellerId: currentUserId() ?? DEMO_TRAVELLER_ID,
       inventoryId: req.inventoryId,
       quantity: units,
       ttlSeconds: HOLD_TTL_SECONDS
@@ -245,7 +247,7 @@ const bookguardInventoryModule: BookingModule = async req => {
     return {
       status: 'HELD',
       module: 'bookguard-engine',
-      message: `${units} ${req.type === 'hotel_booking' ? 'room(s)' : 'seat(s)'} reserved for ${HOLD_TTL_SECONDS / 60} minutes pending demo payment`,
+      message: `${units} ${req.type === 'hotel_booking' ? 'room(s)' : 'seat(s)'} reserved for ${HOLD_TTL_SECONDS} seconds pending demo payment`,
       bookingId: hold.bookingId,
       holdExpiresAt: hold.expiresAt
     };

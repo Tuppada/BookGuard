@@ -12,7 +12,7 @@ import type { ResourceType } from '../transactions/types.js';
 before(async () => {
   // Override dotenv-loaded project credentials in-process so tests cannot contact the live Docker database.
   config.databaseUrl = '';
-  await initDb();
+  await initDb({ seedPgliteDatasets: false });
   await query(`CREATE TABLE dataset_customers (customer_id VARCHAR(32) PRIMARY KEY)`);
   await query(`INSERT INTO dataset_customers VALUES ('test-customer')`);
   await query(`CREATE TABLE dataset_flights (flight_id VARCHAR(32) PRIMARY KEY, available_seats INT, price NUMERIC(12,2), currency VARCHAR(8), airline VARCHAR(128))`);

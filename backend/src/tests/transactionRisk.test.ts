@@ -12,6 +12,7 @@ import { executeBookingSaga } from '../transactions/saga.js';
 import { createMockProviderRegistry } from '../providers/datasetAdapters.js';
 import { MockPaymentService } from '../transactions/payment.js';
 import transactionRoutes from '../routes/transactions.js';
+import { issueToken } from '../auth/session.js';
 import type { ResourceType } from '../transactions/types.js';
 
 const RESOURCE: Record<ResourceType, string> = {
@@ -26,10 +27,11 @@ async function tableRows<T = any>(sql: string, params: any[] = []): Promise<T[]>
 }
 
 let app: FastifyInstance;
+let customerToken: string;
 
 before(async () => {
   config.databaseUrl = '';
-  await initDb();
+  await initDb({ seedPgliteDatasets: false });
 
   // 1. Seed dataset customers
   await query('CREATE TABLE IF NOT EXISTS dataset_customers (customer_id VARCHAR(32) PRIMARY KEY)');
@@ -95,6 +97,7 @@ before(async () => {
   app = Fastify();
   await app.register(transactionRoutes);
   await app.ready();
+  customerToken = issueToken('risk-customer', 'customer');
 });
 
 beforeEach(async () => {
@@ -358,6 +361,7 @@ describe('Phase 6A: Transaction Risk Assessment Service', () => {
       method: 'POST',
       url: '/api/transactions',
       headers: {
+        Authorization: `Bearer ${customerToken}`,
         'Idempotency-Key': 'idem-test-risk-post-1'
       },
       payload: {
@@ -383,6 +387,7 @@ describe('Phase 6A: Transaction Risk Assessment Service', () => {
       method: 'POST',
       url: '/api/transactions',
       headers: {
+        Authorization: `Bearer ${customerToken}`,
         'Idempotency-Key': 'idem-test-risk-get-1'
       },
       payload: {
@@ -400,7 +405,10 @@ describe('Phase 6A: Transaction Risk Assessment Service', () => {
     // 2. Query persisted assessment via GET
     const getRes = await app.inject({
       method: 'GET',
-      url: `/api/transactions/${txId}`
+      url: `/api/transactions/${txId}`,
+      headers: {
+        Authorization: `Bearer ${customerToken}`
+      }
     });
 
     assert.equal(getRes.statusCode, 200);

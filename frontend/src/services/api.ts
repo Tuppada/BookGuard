@@ -19,6 +19,16 @@ export async function fetchInventory() {
   return await res.json();
 }
 
+/** Live Google Flights / Hotels search through SerpApi; results are mirrored into holdable inventory. */
+export async function liveSearchInventory(p: { resource_type: string; origin: string; destination: string; date: string }) {
+  const qs = new URLSearchParams({ live: '1', date: p.date });
+  if (p.resource_type && p.resource_type !== 'all') qs.set('resource_type', p.resource_type);
+  if (p.origin && p.origin !== 'all') qs.set('origin', p.origin);
+  if (p.destination && p.destination !== 'all') qs.set('destination', p.destination);
+  const res = await fetch(`${BASE_URL}/api/inventory/search?${qs}`);
+  return await res.json();
+}
+
 export async function fetchInvariants() {
   const res = await fetch(`${BASE_URL}/api/inventory/invariants`);
   return await res.json();
@@ -276,7 +286,7 @@ export class TransactionApiError extends Error {
   }
 }
 
-async function requestJson(path: string, init?: RequestInit): Promise<{ status: number; body: unknown }> {
+export async function requestJson(path: string, init?: RequestInit): Promise<{ status: number; body: unknown }> {
   let res: Response;
   try {
     res = await fetch(`${BASE_URL}${path}`, init);
@@ -320,6 +330,12 @@ export async function fetchSystemHealth(): Promise<SystemHealth> {
 
 export async function fetchTransactionPage(limit = 20, offset = 0): Promise<TransactionPage> {
   const { status, body } = await requestJson(`/api/transactions?limit=${limit}&offset=${offset}`);
+  if (status !== 200) throw httpError(status, body);
+  return parseOrThrow(() => parseTransactionPage(body));
+}
+
+export async function fetchMyTransactionPage(limit = 20, offset = 0): Promise<TransactionPage> {
+  const { status, body } = await requestJson(`/api/transactions/mine?limit=${limit}&offset=${offset}`);
   if (status !== 200) throw httpError(status, body);
   return parseOrThrow(() => parseTransactionPage(body));
 }

@@ -3,6 +3,8 @@
  * anything bookable) with demo data for gaps. Read-only.
  */
 import { query } from '../db/client.js';
+import { sweepExpiredHolds } from '../booking/engine.js';
+import { syncFlights, syncHotels } from '../providers/serpapi.js';
 import { DESTINATIONS, ORIGIN_CITIES, Destination, City, demoTransportOptions } from './demoData.js';
 import type { BudgetTier, HotelOption, PlaceOption, TransportMode, TransportOption } from './types.js';
 
@@ -41,14 +43,18 @@ function tierForPrice(price: number): BudgetTier {
   return 'budget';
 }
 
-export async function listHotels(dest: Destination): Promise<HotelOption[]> {
+export async function listHotels(dest: Destination, checkIn?: string | null, checkOut?: string | null): Promise<HotelOption[]> {
+  if (checkIn && checkOut) await syncHotels(dest.name, dest.code, checkIn, checkOut); // live Google Hotels via SerpApi
+  await sweepExpiredHolds(); // lapsed holds go back to stock before we read availability
   const res = await query<{ id: string; code: string; name: string; price: string; available_quantity: number }>(
     `SELECT id, code, name, price, available_quantity FROM inventory
-     WHERE resource_type = 'hotel' AND origin = $1 ORDER BY price ASC`,
-    [dest.code]
+     WHERE resource_type = 'hotel' AND origin = $1
+       AND (id NOT LIKE 'serp\_%' OR travel_date = $2::date)
+     ORDER BY price ASC`,
+    [dest.code, checkIn ?? '1970-01-01']
   );
   const fromInventory: HotelOption[] = res.rows
-    .filter(r => !EXCLUDED_INVENTORY.has(r.id))
+    .filter(r => !EXCLUDED_INVENTORY.has(r.id) && r.available_quantity > 0) // held/sold-out stock is not offered
     .map(r => ({
       id: r.id,
       name: r.name,
@@ -63,8 +69,10 @@ export async function listHotels(dest: Destination): Promise<HotelOption[]> {
   return [...dest.demoHotels, ...fromInventory].sort((a, b) => a.pricePerNight - b.pricePerNight);
 }
 
-export async function listTransport(fromCode: string, toCode: string): Promise<TransportOption[]> {
+export async function listTransport(fromCode: string, toCode: string, date?: string | null): Promise<TransportOption[]> {
   if (fromCode === toCode) return [];
+  if (date) await syncFlights(fromCode, toCode, date); // live Google Flights via SerpApi
+  await sweepExpiredHolds();
   const res = await query<{
     id: string;
     resource_type: TransportMode;
@@ -78,11 +86,12 @@ export async function listTransport(fromCode: string, toCode: string): Promise<T
     `SELECT id, resource_type, code, name, departure_time, arrival_time, price, available_quantity
      FROM inventory
      WHERE resource_type IN ('flight', 'train', 'bus') AND origin = $1 AND destination = $2
+       AND (id NOT LIKE 'serp\_%' OR travel_date = $3::date)
      ORDER BY price ASC`,
-    [fromCode, toCode]
+    [fromCode, toCode, date ?? '1970-01-01']
   );
   if (res.rows.length === 0) return demoTransportOptions(fromCode, toCode);
-  return res.rows.map(r => ({
+  const fromInventory: TransportOption[] = res.rows.filter(r => r.available_quantity > 0).map(r => ({
     id: r.id,
     mode: r.resource_type,
     operator: r.name,
@@ -96,6 +105,9 @@ export async function listTransport(fromCode: string, toCode: string): Promise<T
     inventoryId: r.id,
     source: 'inventory' as const
   }));
+  const presentModes = new Set(fromInventory.map(o => o.mode));
+  const missingDemoModes = demoTransportOptions(fromCode, toCode).filter(o => !presentModes.has(o.mode));
+  return [...fromInventory, ...missingDemoModes].sort((a, b) => a.pricePerPerson - b.pricePerPerson);
 }
 
 export function listPlaces(dest: Destination, preferences: string[] = []): PlaceOption[] {

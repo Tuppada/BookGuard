@@ -63,6 +63,10 @@ ALTER TABLE booking_items ADD CONSTRAINT booking_items_status_check CHECK (
 ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS scope VARCHAR(32) DEFAULT 'confirm' NOT NULL;
 ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS state VARCHAR(16) DEFAULT 'COMPLETED' NOT NULL;
 ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL;
+ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE DEFAULT (CURRENT_TIMESTAMP + INTERVAL '24 hours') NOT NULL;
+UPDATE idempotency_keys SET expires_at = COALESCE(updated_at, created_at) + INTERVAL '24 hours'
+WHERE expires_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_idempotency_keys_expires_at ON idempotency_keys(expires_at);
 
 -- High-Demand / Tatkal prepared bookings
 CREATE TABLE IF NOT EXISTS booking_preparations (
@@ -117,6 +121,17 @@ CREATE TABLE IF NOT EXISTS booking_transactions (
   status VARCHAR(24) NOT NULL CHECK (status IN ('PENDING','RESERVING','PROCESSING','COMPLETED','ROLLING_BACK','ROLLED_BACK','FAILED','ROLLBACK_FAILED')),
   currency VARCHAR(8) NOT NULL DEFAULT 'INR',
   total_amount NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (total_amount >= 0),
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS booking_transaction_payments (
+  payment_id VARCHAR(64) PRIMARY KEY,
+  transaction_id VARCHAR(64) NOT NULL UNIQUE REFERENCES booking_transactions(id) ON DELETE CASCADE,
+  amount NUMERIC(12,2) NOT NULL,
+  currency VARCHAR(8) NOT NULL,
+  status VARCHAR(16) NOT NULL CHECK (status IN ('PENDING','AUTHORIZED','CAPTURED','REFUNDED','VOIDED','FAILED')),
+  payment_method VARCHAR(64) NOT NULL,
+  error_message TEXT,
   created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -208,6 +223,14 @@ CREATE TABLE IF NOT EXISTS booking_transaction_recovery_advisories (
 );
 CREATE INDEX IF NOT EXISTS booking_tx_recovery_advisories_tx_idx
   ON booking_transaction_recovery_advisories (transaction_id);
+
+-- Accounts: a traveller can register with a username + password
+ALTER TABLE travellers ADD COLUMN IF NOT EXISTS username VARCHAR(64);
+ALTER TABLE travellers ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255);
+ALTER TABLE travellers ADD COLUMN IF NOT EXISTS role VARCHAR(16) NOT NULL DEFAULT 'customer';
+ALTER TABLE travellers DROP CONSTRAINT IF EXISTS travellers_role_check;
+ALTER TABLE travellers ADD CONSTRAINT travellers_role_check CHECK (role IN ('customer', 'operator'));
+CREATE UNIQUE INDEX IF NOT EXISTS travellers_username_uidx ON travellers (LOWER(username));
 `;
 
 

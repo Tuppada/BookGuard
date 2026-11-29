@@ -3,8 +3,8 @@
 This guide provides step-by-step instructions for demonstrating BookGuard's transaction integrity, Saga orchestration, deterministic risk assessment, and human-in-the-loop recovery intelligence.
 
 Demonstrations can be performed through:
-1. **Interactive Operations Dashboard Web UI** (`http://localhost:5173/transaction-ops`)
-2. **Headless cURL / HTTP API Calls** directly against `http://localhost:3000`
+1. **Interactive Operations Dashboard Web UI** (`http://localhost:3000` → sign in → **Transaction Ops** tab)
+2. **Headless cURL / HTTP API Calls** directly against `http://localhost:3001` (with `Authorization: Bearer <token>`)
 
 ---
 
@@ -17,17 +17,17 @@ Ensure the backend and frontend are running:
 cd backend
 npm run dev
 ```
-*Backend starts on `http://localhost:3000`. By default, it connects to PostgreSQL on `localhost:5433` (or falls back to in-memory PGlite with full schema and seed data).*
+*Backend starts on `http://localhost:3001` by default (or the configured `PORT`). It uses the configured PostgreSQL URL when available and falls back to in-memory PGlite with full schema and the 10 core `dataset_*` tables seeded automatically.*
 
 ### Terminal 2: Frontend Dashboard
 ```bash
 cd frontend
 npm run dev
 ```
-*Frontend starts on `http://localhost:5173`.*
+*Frontend starts on `http://localhost:3000` (proxying `/api` to `http://localhost:3001`).*
 
 Open your browser to:
-👉 **`http://localhost:5173/transaction-ops`** (or click **Transaction Ops** in the top navigation bar).
+👉 **`http://localhost:3000`**, sign in, and click **Transaction Ops** in the top navigation bar.
 
 ---
 
@@ -121,15 +121,22 @@ This scenario demonstrates BookGuard's containment mechanism when an external su
 
 ## Demonstration 4: Headless cURL Demonstrations
 
-You can execute identical scenarios from the terminal:
+All `/api/transactions/*` routes require a bearer token obtained from `POST /api/auth/register` or `POST /api/auth/login`.
+
+### 0. Register or Log In to Obtain a Bearer Token:
+```bash
+TOKEN=$(curl -s -X POST http://localhost:3001/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{ "username": "demo_user", "password": "demo-password-123" }' | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).token)")
+```
 
 ### 1. Successful Booking via cURL:
 ```bash
-curl -X POST http://localhost:3000/api/transactions \
+curl -X POST http://localhost:3001/api/transactions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Idempotency-Key: demo-success-001" \
   -d '{
-    "customerId": "CUST-0001",
     "items": [
       { "type": "hotel", "resourceId": "ROOM-0001", "quantity": 1 },
       { "type": "flight", "resourceId": "FLIGHT-0001", "quantity": 1 }
@@ -137,15 +144,16 @@ curl -X POST http://localhost:3000/api/transactions \
     "paymentMethod": "card_mock"
   }'
 ```
+*(The server binds the booking's `customerId` to the authenticated session identity; ordinary customer tokens cannot spoof another `customerId`.)*
 
 ### 2. Idempotent Duplicate Replay via cURL:
 Execute the exact same cURL command a second time:
 ```bash
-curl -X POST http://localhost:3000/api/transactions \
+curl -X POST http://localhost:3001/api/transactions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Idempotency-Key: demo-success-001" \
   -d '{
-    "customerId": "CUST-0001",
     "items": [
       { "type": "hotel", "resourceId": "ROOM-0001", "quantity": 1 },
       { "type": "flight", "resourceId": "FLIGHT-0001", "quantity": 1 }
@@ -153,16 +161,16 @@ curl -X POST http://localhost:3000/api/transactions \
     "paymentMethod": "card_mock"
   }'
 ```
-*Notice that response returns instantly with the exact same `transactionId`, without creating a new transaction in the database.*
+*Notice that response returns instantly with the exact same `transactionId`, without creating a new transaction in the database (even if JSON object keys are reordered).*
 
 ### 3. Conflicting Payload Rejection via cURL:
 Submit a modified body with the same idempotency key:
 ```bash
-curl -X POST http://localhost:3000/api/transactions \
+curl -X POST http://localhost:3001/api/transactions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Idempotency-Key: demo-success-001" \
   -d '{
-    "customerId": "CUST-0001",
     "items": [
       { "type": "hotel", "resourceId": "ROOM-0001", "quantity": 2 }
     ],
@@ -176,11 +184,11 @@ curl -X POST http://localhost:3000/api/transactions \
 ## Demonstration 5: Inspecting Research Evaluation Artifacts
 
 To view the publication-ready charts generated in Phase 9:
-1. Open the [`experiments/evaluation/`](file:///c:/Users/Shreya/OneDrive/Desktop/BookGuard/experiments/evaluation/) folder.
+1. Open the [`experiments/evaluation/`](experiments/evaluation/) folder.
 2. View the vector SVG charts in any modern browser:
    - `chart_latency_by_scenario.svg`
    - `chart_concurrency_scaling.svg`
    - `chart_risk_scores.svg`
    - `chart_recovery_classification.svg`
    - `chart_lock_contention.svg`
-3. Review [`experiments/evaluation/RESEARCH_EVALUATION.md`](file:///c:/Users/Shreya/OneDrive/Desktop/BookGuard/experiments/evaluation/RESEARCH_EVALUATION.md) for the structured metric breakdown.
+3. Review [`experiments/evaluation/RESEARCH_EVALUATION.md`](experiments/evaluation/RESEARCH_EVALUATION.md) for the structured metric breakdown.

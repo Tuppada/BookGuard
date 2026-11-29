@@ -47,7 +47,7 @@ export function experimentDatabaseName(runId: string): string {
 
 async function openPglite(): Promise<ExperimentDatabase> {
   config.databaseUrl = '';
-  await initDb();
+  await initDb({ seedPgliteDatasets: false });
   if (!isEnginePGlite()) throw new Error('Expected the embedded PGlite engine but a native connection is active');
   const version = await query<{ version: string }>('SELECT version()');
   return {

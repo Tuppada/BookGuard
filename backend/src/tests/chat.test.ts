@@ -273,6 +273,49 @@ describe('booking hand-off', () => {
 
 // ---------------------------------------------------------------------------
 describe('error handling', () => {
+  test('kill switch stops and resumes chat execution', async () => {
+    const stopped = await http('POST', '/api/control/stop');
+    assert.equal(stopped.status, 200);
+    assert.equal(stopped.body.stopped, true);
+
+    const blocked = await http('POST', '/api/chat', { message: 'Plan a 3-day Goa trip' });
+    assert.equal(blocked.status, 200);
+    assert.match(blocked.body.reply, /execution is stopped/i);
+
+    const resumed = await http('POST', '/api/control/resume');
+    assert.equal(resumed.status, 200);
+    assert.equal(resumed.body.stopped, false);
+  });
+
+  test('from-city to-destination routes populate both origin and destination', async () => {
+    const c = chat();
+    const mangalore = await c.say('I want to go from Mangaluru to Bengaluru for 3 days');
+    assert.equal(mangalore.trip.origin?.name, 'Mangaluru');
+    assert.equal(mangalore.trip.destination?.name, 'Bengaluru');
+    assert.equal(mangalore.trip.durationDays, 3);
+
+    const delhi = await c.say('I want to go from Bengaluru to Delhi for 3 days');
+    assert.equal(delhi.trip.origin?.name, 'Bengaluru');
+    assert.equal(delhi.trip.destination?.name, 'Delhi');
+    assert.equal(delhi.trip.durationDays, 3);
+  });
+
+  test('side-panel trip edits synchronize through chat state', async () => {
+    const c = chat();
+    await c.say('I want to visit Goa for 3 days from Bengaluru');
+    const changedDestination = await c.say('Change destination to Delhi');
+    assert.equal(changedDestination.trip.destination?.name, 'Delhi');
+
+    const changedOrigin = await c.say('Change starting city to Mumbai');
+    assert.equal(changedOrigin.trip.origin?.name, 'Mumbai');
+
+    const changedTravellers = await c.say('Change number of travellers to 5');
+    assert.equal(changedTravellers.trip.travellers, 5);
+
+    const changedDuration = await c.say('Change trip duration to 5 days');
+    assert.equal(changedDuration.trip.durationDays, 5);
+  });
+
   test('empty, too long, unsupported and invalid input get natural replies', async () => {
     const c = chat();
     assert.match((await c.say('')).reply, /Please type a message/);
@@ -305,6 +348,7 @@ describe('AI service integration', () => {
   const base: TravelIntent = {
     intent: 'plan_trip', destination: null, origin: null, startDate: null, durationDays: null, durationDelta: null,
     travellers: null, travellersDelta: null, budgetTier: null, budgetAmount: null, preferences: [], target: null,
+    bookingPriority: null,
     transportMode: null, optionIndex: null, optionId: null, optionWhich: null, pendingField: null,
     missingInformation: [], action: 'generate_itinerary', reply: null
   };
@@ -419,6 +463,118 @@ describe('booking priority and package estimation', () => {
     const trainTurn = await c.say('add a train');
     assert.equal(trainTurn.trip.transport?.mode, 'train');
     assert.ok(trainTurn.trip.estimate.total > 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('unsupported and international destination guardrails', () => {
+  const baseLlmIntent: TravelIntent = {
+    intent: 'plan_trip', destination: null, origin: null, startDate: null, durationDays: null, durationDelta: null,
+    travellers: null, travellersDelta: null, budgetTier: null, budgetAmount: null, preferences: [], target: null,
+    bookingPriority: null, transportMode: null, optionIndex: null, optionId: null, optionWhich: null,
+    pendingField: null, missingInformation: [], action: 'answer', reply: null
+  };
+
+  test('1. international destination (Bangalore to Japan) explains booking limits, offers planning help, and asks one follow-up', async () => {
+    const c = chat();
+    const res = await c.say('Plan a trip from Bangalore to Japan.');
+    assert.equal(res.trip.destination, null);
+    assert.equal(res.bookingRequest, null);
+    assert.match(res.reply, /cannot currently execute bookings/i);
+    assert.match(res.reply, /international|unsupported/i);
+    assert.match(res.reply, /general itinerary|planning guidance/i);
+    assert.match(res.reply, /nationality|official sources/i);
+    assert.equal((res.reply.match(/\?/g) ?? []).length, 1);
+  });
+
+  test('2. supported destination (Bangalore to Goa) enters the normal bookable planning flow', async () => {
+    const c = chat();
+    const first = await c.say('Plan a trip from Bangalore to Goa.');
+    assert.equal(first.trip.origin?.name, 'Bengaluru');
+    assert.equal(first.trip.destination?.name, 'Goa');
+    assert.equal(first.bookingRequest, null);
+
+    const planned = await c.say('3 days for 2 people starting 15 Oct');
+    assert.equal(planned.trip.status, 'PLANNED');
+    assert.ok(planned.trip.itinerary?.length === 3);
+    assert.ok(planned.recommendations?.hotels.length);
+    assert.ok(planned.recommendations?.transport.length);
+  });
+
+  test('3. unsupported destination with a hotel-booking request does not reserve or fake availability', async () => {
+    const c = chat();
+    const res = await c.say('Book a hotel in Tokyo for 3 nights');
+    assert.equal(res.bookingRequest, null);
+    assert.equal(res.trip.destination, null);
+    assert.match(res.reply, /cannot currently execute hotel bookings/i);
+    assert.doesNotMatch(res.reply, /HELD|CONFIRMED|reserved for 1 minute/i);
+    assert.equal((res.reply.match(/\?/g) ?? []).length, 1);
+  });
+
+  test('4. booking an international flight is rejected cleanly even when a domestic trip is already planned', async () => {
+    const c = chat();
+    await c.say('Plan a 3-day trip to Goa from Bengaluru on 15 October for 2 people');
+    const genericIntl = await c.say('Book an international flight');
+    assert.equal(genericIntl.bookingRequest, null);
+    assert.equal(genericIntl.trip.bookingRequests.length, 0);
+    assert.match(genericIntl.reply, /cannot currently execute international flight bookings/i);
+    assert.equal(genericIntl.trip.destination?.name, 'Goa');
+
+    const namedIntl = await c.say('Book an international flight from Bangalore to Japan');
+    assert.equal(namedIntl.bookingRequest, null);
+    assert.equal(namedIntl.trip.bookingRequests.length, 0);
+    assert.match(namedIntl.reply, /cannot currently execute.*flight bookings/i);
+  });
+
+  test('5. general international itinerary offers guidance without faking live booking (demo and LLM modes)', async () => {
+    const c = chat();
+    const offline = await c.say('Give me a 5-day itinerary for Japan');
+    assert.equal(offline.bookingRequest, null);
+    assert.equal(offline.trip.destination, null);
+    assert.match(offline.reply, /cannot currently execute bookings/i);
+    assert.match(offline.reply, /general itinerary/i);
+
+    setLlmExtractorForTests(async () => ({
+      ...baseLlmIntent,
+      intent: 'plan_trip',
+      destination: 'Japan',
+      durationDays: 5,
+      reply:
+        'BookGuard cannot currently execute bookings or check live availability for Japan, but for 5 days you could split your time between Tokyo (3 days) and Kyoto (2 days). Check official government sources for visa rules based on your nationality. Would you prefer focusing more on food and cities or temples and nature?'
+    }));
+    try {
+      const llmRes = await c.say('Give me a 5-day itinerary for Japan');
+      assert.equal(llmRes.aiMode, 'llm');
+      assert.equal(llmRes.bookingRequest, null);
+      assert.equal(llmRes.trip.destination, null);
+      assert.match(llmRes.reply, /Tokyo.*Kyoto/i);
+      assert.match(llmRes.reply, /cannot currently execute bookings/i);
+      assert.equal((llmRes.reply.match(/\?/g) ?? []).length, 1);
+    } finally {
+      setLlmExtractorForTests(null);
+    }
+  });
+
+  test('6. changing an existing supported trip destination to an unsupported country preserves the existing plan', async () => {
+    const c = chat();
+    await c.say('Plan a 3-day trip to Goa from Bengaluru on 15 October for 2 people');
+    const changed = await c.say('Change destination to Japan');
+    assert.equal(changed.bookingRequest, null);
+    assert.equal(changed.trip.destination?.name, 'Goa');
+    assert.equal(changed.trip.status, 'PLANNED');
+    assert.match(changed.reply, /kept your Goa plan unchanged/i);
+    assert.match(changed.reply, /cannot currently execute bookings/i);
+  });
+
+  test('7. asking whether BookGuard can actually make the booking answers truthfully without creating a booking', async () => {
+    const c = chat();
+    await c.say('Plan a 3-day trip to Goa from Bengaluru on 15 October for 2 people');
+    const q = await c.say('Can BookGuard actually make the booking?');
+    assert.equal(q.bookingRequest, null);
+    assert.equal(q.trip.bookingRequests.length, 0);
+    assert.equal(q.intent?.intent, 'general_question');
+    assert.match(q.reply, /demo booking requests/i);
+    assert.match(q.reply, /does not process real airline\/hotel payments or execute international bookings/i);
   });
 });
 

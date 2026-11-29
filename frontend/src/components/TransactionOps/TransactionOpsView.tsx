@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  fetchMyTransactionPage,
   fetchSystemHealth,
   fetchTransactionDetails,
   fetchTransactionPage,
   TransactionApiError
 } from '../../services/api';
+import { getStoredUser } from '../../services/auth';
 import {
   buildProviderOperations,
   derivePaymentSummary,
@@ -140,17 +142,23 @@ export const TransactionOpsView: React.FC<{ copilot?: CopilotProps }> = ({ copil
     }
   }, []);
 
+  const isCustomerSession = getStoredUser()?.role === 'customer';
+
   const loadList = useCallback(async (offset: number) => {
     setListLoading(true);
     try {
-      setPage(await fetchTransactionPage(PAGE_SIZE, offset));
+      setPage(
+        isCustomerSession
+          ? await fetchMyTransactionPage(PAGE_SIZE, offset)
+          : await fetchTransactionPage(PAGE_SIZE, offset)
+      );
       setListError(null);
     } catch (err) {
       setListError(errorMessage(err, 'Unable to load transactions.'));
     } finally {
       setListLoading(false);
     }
-  }, []);
+  }, [isCustomerSession]);
 
   const loadTransaction = useCallback(async (id: string) => {
     const transactionId = id.trim();
@@ -256,7 +264,7 @@ export const TransactionOpsView: React.FC<{ copilot?: CopilotProps }> = ({ copil
           onRefresh={() => void loadList(page?.offset ?? 0)}
           onPage={offset => void loadList(offset)}
         />
-        <DemoScenariosPanel onCreated={handleCreated} />
+        <DemoScenariosPanel onCreated={handleCreated} customerOnly={isCustomerSession} />
       </div>
 
       <div aria-live="polite" aria-busy={detailsLoading}>

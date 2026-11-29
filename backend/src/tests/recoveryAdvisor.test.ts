@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { before, beforeEach, describe, it } from 'node:test';
+import { after, before, beforeEach, describe, it } from 'node:test';
 import Fastify, { FastifyInstance } from 'fastify';
 import { config } from '../config.js';
 import { initDb, query } from '../db/client.js';
@@ -12,13 +12,18 @@ import { executeBookingSaga } from '../transactions/saga.js';
 import { createMockProviderRegistry } from '../providers/datasetAdapters.js';
 import { MockPaymentService } from '../transactions/payment.js';
 import transactionRoutes from '../routes/transactions.js';
+import { issueToken } from '../auth/session.js';
 import type { ResourceType } from '../transactions/types.js';
 
 let app: FastifyInstance;
+let operatorToken: string;
+let prevFaultInjection: string | undefined;
 
 before(async () => {
+  prevFaultInjection = process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = 'true';
   config.databaseUrl = '';
-  await initDb();
+  await initDb({ seedPgliteDatasets: false });
 
   // 1. Seed dataset customers
   await query('CREATE TABLE IF NOT EXISTS dataset_customers (customer_id VARCHAR(32) PRIMARY KEY)');
@@ -86,6 +91,13 @@ before(async () => {
   app = Fastify();
   await app.register(transactionRoutes);
   await app.ready();
+  operatorToken = issueToken('rec-test-operator', 'operator');
+});
+
+after(async () => {
+  await app?.close();
+  if (prevFaultInjection === undefined) delete process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  else process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = prevFaultInjection;
 });
 
 beforeEach(async () => {
@@ -442,7 +454,10 @@ describe('Phase 6B: Recovery Intelligence / Recovery Advisor Service', () => {
     const response = await app.inject({
       method: 'POST',
       url: '/api/transactions',
-      headers: { 'Idempotency-Key': 'idem-test-rec-15' },
+      headers: {
+        Authorization: `Bearer ${operatorToken}`,
+        'Idempotency-Key': 'idem-test-rec-15'
+      },
       payload: {
         customerId: 'rec-customer',
         items: [
@@ -463,7 +478,8 @@ describe('Phase 6B: Recovery Intelligence / Recovery Advisor Service', () => {
     // Query GET
     const getRes = await app.inject({
       method: 'GET',
-      url: `/api/transactions/${postBody.transactionId}`
+      url: `/api/transactions/${postBody.transactionId}`,
+      headers: { Authorization: `Bearer ${operatorToken}` }
     });
 
     assert.equal(getRes.statusCode, 200);
@@ -479,7 +495,10 @@ describe('Phase 6B: Recovery Intelligence / Recovery Advisor Service', () => {
     const response = await app.inject({
       method: 'POST',
       url: '/api/transactions',
-      headers: { 'Idempotency-Key': 'idem-test-rec-16' },
+      headers: {
+        Authorization: `Bearer ${operatorToken}`,
+        'Idempotency-Key': 'idem-test-rec-16'
+      },
       payload: {
         customerId: 'rec-customer',
         items: [{ type: 'flight', resourceId: 'flt-rec-1', quantity: 1 }]
@@ -492,7 +511,8 @@ describe('Phase 6B: Recovery Intelligence / Recovery Advisor Service', () => {
 
     const getRes = await app.inject({
       method: 'GET',
-      url: `/api/transactions/${postBody.transactionId}`
+      url: `/api/transactions/${postBody.transactionId}`,
+      headers: { Authorization: `Bearer ${operatorToken}` }
     });
 
     assert.equal(getRes.statusCode, 200);

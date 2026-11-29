@@ -5,10 +5,12 @@ import userEvent from '@testing-library/user-event';
 import App from './App';
 
 describe('App navigation', () => {
-  it('renders prototype navigation with AI Planner, Data Library, My Trips, and Transaction Ops', async () => {
+  it('renders prototype navigation with AI Planner, Inventory, My Trips, and Transaction Ops', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      const body = url.includes('/api/inventory') && !url.includes('invariants')
+      const body = url.includes('/api/auth/me')
+        ? { success: true, user: { id: 'usr_test', username: 'tester', name: 'Test User', email: 't@example.com' } }
+        : url.includes('/api/inventory') && !url.includes('invariants')
         ? { success: true, items: [] }
         : url.includes('/api/transactions')
           ? { success: true, total: 0, limit: 10, offset: 0, transactions: [] }
@@ -21,8 +23,10 @@ describe('App navigation', () => {
     }));
     vi.spyOn(console, 'log').mockImplementation(() => {});
 
+    sessionStorage.setItem('bg_auth', JSON.stringify({ token: 't', user: { id: 'usr_test', username: 'tester', name: 'Test User', email: 't@example.com' } }));
     render(<App />);
-    for (const label of ['AI Planner', 'Data Library', 'My Trips', 'Transaction Ops']) {
+    await screen.findByRole('button', { name: /AI Planner/ }); // the app first confirms the saved login
+    for (const label of ['AI Planner', 'Inventory', 'My Trips', 'Transaction Ops']) {
       expect(screen.getByRole('button', { name: new RegExp(label) })).toBeTruthy();
     }
 

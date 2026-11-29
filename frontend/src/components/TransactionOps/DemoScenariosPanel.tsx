@@ -26,13 +26,14 @@ interface IdempotencyResult {
 
 interface Props {
   onCreated: (transactionId: string) => void;
+  customerOnly?: boolean;
 }
 
 /**
  * Demo scenarios submit the backend's deterministic failure-injection requests to the real
  * POST /api/transactions endpoint, only after explicit confirmation. Nothing is simulated here.
  */
-export const DemoScenariosPanel: React.FC<Props> = ({ onCreated }) => {
+export const DemoScenariosPanel: React.FC<Props> = ({ onCreated, customerOnly = false }) => {
   const [scenarios, setScenarios] = useState<DemoScenario[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -105,7 +106,7 @@ export const DemoScenariosPanel: React.FC<Props> = ({ onCreated }) => {
             POST /api/transactions. Results are real, persisted saga outcomes.
           </p>
         </div>
-        {!scenarios && (
+        {!scenarios && !customerOnly && (
           <div className="txops-section-actions">
             <button type="button" className="txops-btn ghost" onClick={load} disabled={loading}>
               {loading ? 'Loading scenarios…' : 'Show scenarios'}
@@ -113,6 +114,13 @@ export const DemoScenariosPanel: React.FC<Props> = ({ onCreated }) => {
           </div>
         )}
       </header>
+
+      {customerOnly && (
+        <p className="txops-callout">
+          Signed in as a <strong>Customer</strong>: your table on the left shows only your own transactions.
+          Platform-wide transaction views and fault-injection demo scenarios are restricted to <strong>Operator</strong> accounts.
+        </p>
+      )}
 
       {error && <p className="txops-alert tone-fail" role="alert">{error}</p>}
 

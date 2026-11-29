@@ -8,12 +8,17 @@ import type { FastifyInstance } from 'fastify';
 import { config } from '../config.js';
 import { initDb, query } from '../db/client.js';
 import { buildApp } from '../server.js';
+import { issueToken } from '../auth/session.js';
 
 let app: FastifyInstance;
+let operatorToken: string;
+let prevFaultInjection: string | undefined;
 
 before(async () => {
+  prevFaultInjection = process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = 'true';
   config.databaseUrl = '';
-  await initDb();
+  await initDb({ seedPgliteDatasets: false });
   const sql = [
     `CREATE TABLE dataset_customers (customer_id VARCHAR(32) PRIMARY KEY)`,
     `INSERT INTO dataset_customers VALUES ('res-customer')`,
@@ -40,6 +45,7 @@ before(async () => {
   ];
   for (const s of sql) await query(s);
   app = await buildApp();
+  operatorToken = issueToken('res-test-operator', 'operator');
 });
 
 beforeEach(async () => {
@@ -49,10 +55,20 @@ beforeEach(async () => {
 
 after(async () => {
   await app?.close();
+  if (prevFaultInjection === undefined) delete process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  else process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = prevFaultInjection;
 });
 
 async function api(method: 'GET' | 'POST', url: string, payload?: unknown, headers: Record<string, string> = {}) {
-  const res = await app.inject({ method, url, payload: payload as any, headers });
+  const res = await app.inject({
+    method,
+    url,
+    payload: payload as any,
+    headers: {
+      Authorization: `Bearer ${operatorToken}`,
+      ...headers
+    }
+  });
   return { status: res.statusCode, body: res.json() as any };
 }
 

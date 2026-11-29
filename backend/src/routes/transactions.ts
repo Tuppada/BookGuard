@@ -5,6 +5,7 @@ import {
   getTransactionDetails,
   listTransactions
 } from '../transactions/saga.js';
+import { getTransactionOwner } from '../transactions/store.js';
 import { getDemoScenarioCatalog } from '../transactions/demoScenarios.js';
 import { buildReplacementRequest, getCustomerResolution } from '../transactions/customerResolution.js';
 import {
@@ -19,6 +20,13 @@ import type { ResourceType } from '../transactions/types.js';
 import type { InjectedFailures } from '../providers/datasetAdapters.js';
 import type { ProviderTelemetryOverride } from '../ai/transactionRisk.js';
 import type { RecoveryAdvisorOptions } from '../ai/recoveryAdvisor.js';
+import {
+  bearerFrom,
+  currentUser,
+  verifySessionToken,
+  type SessionPrincipal
+} from '../auth/session.js';
+import { isFaultInjectionEnabled } from '../config.js';
 
 interface CreateTransactionBody {
   customerId?: string;
@@ -36,6 +44,15 @@ interface CreateTransactionBody {
   simulateRecoveryError?: boolean;
 }
 
+const FAULT_INJECTION_FIELDS = [
+  'failureSimulation',
+  'paymentFailureSimulation',
+  'riskOverrides',
+  'simulateRiskError',
+  'recoveryOverrides',
+  'simulateRecoveryError'
+] as const;
+
 function sendError(reply: FastifyReply, err: unknown) {
   if (err instanceof TransactionEngineError) {
     return reply.status(err.statusCode).send({
@@ -44,12 +61,102 @@ function sendError(reply: FastifyReply, err: unknown) {
       message: err.message
     });
   }
-  const message = err instanceof Error ? err.message : String(err);
+  console.error('[TransactionAPI] Unexpected request failure:', err);
   return reply.status(500).send({
     success: false,
     error: 'INTERNAL_SERVER_ERROR',
-    message
+    message: 'An unexpected transaction service error occurred.'
   });
+}
+
+function authenticateRequest(req: FastifyRequest): SessionPrincipal | null {
+  const fromContext = currentUser();
+  if (fromContext) return fromContext;
+  return verifySessionToken(bearerFrom(req.headers.authorization));
+}
+
+function requireAuth(req: FastifyRequest, reply: FastifyReply): SessionPrincipal | null {
+  const principal = authenticateRequest(req);
+  if (!principal) {
+    reply.status(401).send({
+      success: false,
+      error: 'UNAUTHENTICATED',
+      message: 'Authentication required. Provide a valid Authorization: Bearer <token> header.'
+    });
+    return null;
+  }
+  return principal;
+}
+
+function requireOperator(principal: SessionPrincipal, reply: FastifyReply): boolean {
+  if (principal.role !== 'operator') {
+    reply.status(403).send({
+      success: false,
+      error: 'OPERATOR_REQUIRED',
+      message: 'Operator authorization is required for this endpoint.'
+    });
+    return false;
+  }
+  return true;
+}
+
+async function requireTransactionAccess(
+  principal: SessionPrincipal,
+  transactionId: string,
+  reply: FastifyReply
+): Promise<boolean> {
+  const ownerId = await getTransactionOwner(transactionId);
+  if (!ownerId) {
+    reply.status(404).send({
+      success: false,
+      error: 'TRANSACTION_NOT_FOUND',
+      message: 'Transaction was not found'
+    });
+    return false;
+  }
+  if (principal.role !== 'operator' && ownerId !== principal.userId) {
+    reply.status(403).send({
+      success: false,
+      error: 'FORBIDDEN',
+      message: 'You do not have permission to access this transaction.'
+    });
+    return false;
+  }
+  return true;
+}
+
+function findSuppliedFaultInjectionFields(body: Record<string, unknown> | undefined): string[] {
+  if (!body || typeof body !== 'object') return [];
+  return FAULT_INJECTION_FIELDS.filter(field => body[field] !== undefined);
+}
+
+function enforceFaultInjectionPolicy(
+  principal: SessionPrincipal,
+  body: Record<string, unknown> | undefined,
+  reply: FastifyReply
+): boolean {
+  const supplied = findSuppliedFaultInjectionFields(body);
+  if (supplied.length === 0) return true;
+
+  if (!isFaultInjectionEnabled()) {
+    reply.status(403).send({
+      success: false,
+      error: 'FAULT_INJECTION_DISABLED',
+      message: `Fault injection and override controls (${supplied.join(', ')}) are disabled.`
+    });
+    return false;
+  }
+
+  if (principal.role !== 'operator') {
+    reply.status(403).send({
+      success: false,
+      error: 'OPERATOR_REQUIRED',
+      message: 'Operator authorization is required to use fault injection or override controls.'
+    });
+    return false;
+  }
+
+  return true;
 }
 
 const VALID_TYPES: ResourceType[] = ['hotel', 'flight', 'transport', 'activity'];
@@ -125,7 +232,55 @@ async function executeIdempotentTransaction(
 export default async function transactionRoutes(app: FastifyInstance): Promise<void> {
   // 1. POST /api/transactions
   app.post('/api/transactions', async (req: FastifyRequest<{ Body: CreateTransactionBody }>, reply: FastifyReply) => {
-    // 1. Validate Idempotency-Key header
+    const principal = requireAuth(req, reply);
+    if (!principal) return;
+
+    // Validate request body shape early so fault-injection policy & identity checks run safely.
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return reply.status(400).send({
+        success: false,
+        error: 'MALFORMED_REQUEST',
+        message: 'Request body must be a valid JSON object'
+      });
+    }
+
+    if (!enforceFaultInjectionPolicy(principal, body as Record<string, unknown>, reply)) {
+      return;
+    }
+
+    // Server-controlled identity: customers can only book as themselves; operators specify customerId explicitly.
+    let effectiveCustomerId: string;
+    if (principal.role === 'customer') {
+      if (body.customerId !== undefined) {
+        if (typeof body.customerId !== 'string' || body.customerId.trim() === '') {
+          return reply.status(400).send({
+            success: false,
+            error: 'INVALID_REQUEST',
+            message: 'customerId must be a non-empty string when provided'
+          });
+        }
+        if (body.customerId.trim() !== principal.userId) {
+          return reply.status(403).send({
+            success: false,
+            error: 'CUSTOMER_ID_MISMATCH',
+            message: 'Authenticated customers cannot create transactions for another customer.'
+          });
+        }
+      }
+      effectiveCustomerId = principal.userId;
+    } else {
+      if (!body.customerId || typeof body.customerId !== 'string' || body.customerId.trim() === '') {
+        return reply.status(400).send({
+          success: false,
+          error: 'INVALID_REQUEST',
+          message: 'customerId is required'
+        });
+      }
+      effectiveCustomerId = body.customerId.trim();
+    }
+
+    // Validate Idempotency-Key header
     let idempotencyKey: string | undefined;
     try {
       idempotencyKey = readIdempotencyKey(req.headers as Record<string, unknown>, req.body);
@@ -138,24 +293,6 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
         success: false,
         error: 'MISSING_IDEMPOTENCY_KEY',
         message: 'Idempotency-Key header is required'
-      });
-    }
-
-    // 2. Validate request body shape
-    const body = req.body;
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return reply.status(400).send({
-        success: false,
-        error: 'MALFORMED_REQUEST',
-        message: 'Request body must be a valid JSON object'
-      });
-    }
-
-    if (!body.customerId || typeof body.customerId !== 'string' || body.customerId.trim() === '') {
-      return reply.status(400).send({
-        success: false,
-        error: 'INVALID_REQUEST',
-        message: 'customerId is required'
       });
     }
 
@@ -218,11 +355,19 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
       seenResourceIds.add(dedupeKey);
     }
 
-    return executeIdempotentTransaction(reply, idempotencyKey, body);
+    const authorizedBody: CreateTransactionBody = {
+      ...body,
+      customerId: effectiveCustomerId
+    };
+    return executeIdempotentTransaction(reply, idempotencyKey, authorizedBody);
   });
 
-  // GET /api/transactions — read-only, paginated summaries for the operations dashboard.
+  // GET /api/transactions — operator-only paginated summaries for the operations dashboard.
   app.get('/api/transactions', async (req: FastifyRequest<{ Querystring: { limit?: string; offset?: string } }>, reply: FastifyReply) => {
+    const principal = requireAuth(req, reply);
+    if (!principal) return;
+    if (!requireOperator(principal, reply)) return;
+
     const parse = (raw: string | undefined, fallback: number, min: number, max: number): number | null => {
       if (raw === undefined || raw === '') return fallback;
       if (!/^\d+$/.test(raw)) return null;
@@ -246,8 +391,40 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
     }
   });
 
-  // GET /api/transactions/demo-scenarios — read-only catalog; submitting a scenario is an explicit POST.
-  app.get('/api/transactions/demo-scenarios', async (_req: FastifyRequest, reply: FastifyReply) => {
+  // GET /api/transactions/mine — authenticated customer's own paginated transactions (strictly server-scoped).
+  app.get('/api/transactions/mine', async (req: FastifyRequest<{ Querystring: { limit?: string; offset?: string } }>, reply: FastifyReply) => {
+    const principal = requireAuth(req, reply);
+    if (!principal) return;
+
+    const parse = (raw: string | undefined, fallback: number, min: number, max: number): number | null => {
+      if (raw === undefined || raw === '') return fallback;
+      if (!/^\d+$/.test(raw)) return null;
+      const value = Number(raw);
+      return value >= min && value <= max ? value : null;
+    };
+    const limit = parse(req.query?.limit, 20, 1, 100);
+    const offset = parse(req.query?.offset, 0, 0, 1_000_000);
+    if (limit === null || offset === null) {
+      return reply.status(400).send({
+        success: false,
+        error: 'INVALID_PAGINATION',
+        message: 'limit must be an integer from 1 to 100 and offset a non-negative integer'
+      });
+    }
+    try {
+      const page = await listTransactions({ limit, offset, customerId: principal.userId });
+      return reply.status(200).send({ success: true, ...page });
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  });
+
+  // GET /api/transactions/demo-scenarios — operator-only read-only catalog.
+  app.get('/api/transactions/demo-scenarios', async (req: FastifyRequest, reply: FastifyReply) => {
+    const principal = requireAuth(req, reply);
+    if (!principal) return;
+    if (!requireOperator(principal, reply)) return;
+
     try {
       const scenarios = await getDemoScenarioCatalog();
       return reply.status(200).send({ success: true, scenarios });
@@ -258,6 +435,9 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
 
   // 2. GET /api/transactions/:id
   app.get('/api/transactions/:id', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const principal = requireAuth(req, reply);
+    if (!principal) return;
+
     const { id } = req.params;
     if (!id || typeof id !== 'string') {
       return reply.status(400).send({
@@ -268,6 +448,7 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
     }
 
     try {
+      if (!(await requireTransactionAccess(principal, id, reply))) return;
       const details = await getTransactionDetails(id);
       return reply.status(200).send({
         success: true,
@@ -293,7 +474,11 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
 
   // GET /api/transactions/:id/resolution — read-only customer options and real dataset alternatives.
   app.get('/api/transactions/:id/resolution', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const principal = requireAuth(req, reply);
+    if (!principal) return;
+
     try {
+      if (!(await requireTransactionAccess(principal, req.params.id, reply))) return;
       const resolution = await getCustomerResolution(req.params.id);
       return reply.status(200).send({ success: true, ...resolution });
     } catch (err) {
@@ -307,6 +492,15 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
     Params: { id: string };
     Body?: { alternativeResourceId?: string };
   }>, reply: FastifyReply) => {
+    const principal = requireAuth(req, reply);
+    if (!principal) return;
+
+    try {
+      if (!(await requireTransactionAccess(principal, req.params.id, reply))) return;
+    } catch (err) {
+      return sendError(reply, err);
+    }
+
     let idempotencyKey: string | undefined;
     try {
       idempotencyKey = readIdempotencyKey(req.headers as Record<string, unknown>);
@@ -337,6 +531,9 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
     Params: { id: string };
     Body?: { paymentFailureSimulation?: PaymentFailureConfig };
   }>, reply: FastifyReply) => {
+    const principal = requireAuth(req, reply);
+    if (!principal) return;
+
     const { id } = req.params;
     if (!id || typeof id !== 'string') {
       return reply.status(400).send({
@@ -346,8 +543,24 @@ export default async function transactionRoutes(app: FastifyInstance): Promise<v
       });
     }
 
+    if (!enforceFaultInjectionPolicy(principal, req.body as Record<string, unknown> | undefined, reply)) {
+      return;
+    }
+
+    try {
+      if (!(await requireTransactionAccess(principal, id, reply))) return;
+    } catch (err) {
+      return sendError(reply, err);
+    }
+
     // Optional idempotency header for cancel operations
-    const idempotencyKey = readIdempotencyKey(req.headers as Record<string, unknown>, req.body);
+    let idempotencyKey: string | undefined;
+    try {
+      idempotencyKey = readIdempotencyKey(req.headers as Record<string, unknown>, req.body);
+    } catch (err) {
+      return sendError(reply, err);
+    }
+
     if (idempotencyKey) {
       try {
         const claim = await beginTransactionIdempotency(idempotencyKey, { id, body: req.body }, 'cancel_transaction');

@@ -47,7 +47,7 @@ async function tableRows<T = any>(sql: string, params: any[] = []): Promise<T[]>
 
 before(async () => {
   config.databaseUrl = '';
-  await initDb();
+  await initDb({ seedPgliteDatasets: false });
   await query(`CREATE TABLE dataset_customers (customer_id VARCHAR(32) PRIMARY KEY)`);
   await query(`INSERT INTO dataset_customers VALUES ('saga-customer')`);
 

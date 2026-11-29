@@ -1,7 +1,12 @@
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import { config } from './config.js';
-import { initDb, query } from './db/client.js';
+import { getDatasetBootstrapState, initDb, query } from './db/client.js';
+import {
+  TELEMETRY_DATASET_TABLES,
+  TRANSACTION_CORE_TABLES,
+  TRANSACTION_DATASET_TABLES
+} from './db/pgliteDatasets.js';
 import { initRedis } from './redis/client.js';
 import { startHoldSweeper } from './redis/holdManager.js';
 import inventoryRoutes from './routes/inventory.js';
@@ -17,8 +22,17 @@ import referenceDataRoutes from './routes/referenceData.js';
 import currencyRoutes from './routes/currency.js';
 import datasetRoutes from './routes/datasets.js';
 import transactionRoutes from './routes/transactions.js';
+import translateRoutes from './routes/translate.js';
+import authRoutes, { ensureDevOperatorAccount } from './routes/auth.js';
+import { assertAuthConfig, bearerFrom, runWithSession, verifySessionToken } from './auth/session.js';
+import { stopHoldSweeper } from './redis/holdManager.js';
+import { closeRedis } from './redis/client.js';
+import trapPackRoutes from './routes/trapPack.js';
 
 export async function buildApp() {
+  // Validate authentication configuration before accepting any requests (fails safely in production).
+  assertAuthConfig();
+
   const fastify = Fastify({
     logger: {
       level: config.nodeEnv === 'production' ? 'info' : 'warn'
@@ -32,22 +46,52 @@ export async function buildApp() {
     credentials: true
   });
 
+  // Identify the logged-in user and role (if any) for the whole request async chain.
+  fastify.addHook('onRequest', (req, _reply, done) => {
+    runWithSession(verifySessionToken(bearerFrom(req.headers.authorization)), done);
+  });
+
   // Health check
-  // Read-only probes: database reachability plus presence of the transaction, risk and recovery tables.
+  // Read-only probes: database reachability plus presence of all required transaction, dataset, risk, and recovery tables.
   fastify.get('/api/health', async () => {
     let checks: Record<'database' | 'transactionEngine' | 'riskEngine' | 'recoveryEngine', 'CONNECTED' | 'READY' | 'UNAVAILABLE'>;
     try {
-      const tables = await query<{ tx: string | null; risk: string | null; recovery: string | null }>(
-        `SELECT to_regclass('public.booking_transactions')::text AS tx,
-                to_regclass('public.booking_transaction_risk_assessments')::text AS risk,
-                to_regclass('public.booking_transaction_recovery_advisories')::text AS recovery`
+      const bootstrap = getDatasetBootstrapState();
+      const requiredTables = [
+        ...TRANSACTION_CORE_TABLES,
+        ...TRANSACTION_DATASET_TABLES,
+        ...TELEMETRY_DATASET_TABLES,
+        'booking_transaction_risk_assessments',
+        'booking_transaction_recovery_advisories'
+      ];
+      const probe = await query<{ table_name: string; reg: string | null }>(
+        `SELECT t AS table_name, to_regclass('public.' || t)::text AS reg
+         FROM unnest($1::text[]) AS t`,
+        [requiredTables]
       );
-      const row = tables.rows[0];
+      const present = new Set(probe.rows.filter(r => r.reg !== null).map(r => r.table_name));
+      const allPresent = (names: readonly string[]) => names.every(n => present.has(n));
+
+      const coreTablesOk = allPresent(TRANSACTION_CORE_TABLES);
+      const datasetTablesOk = allPresent(TRANSACTION_DATASET_TABLES);
+      const telemetryTablesOk = allPresent(TELEMETRY_DATASET_TABLES);
+
+      let hasCustomerSeed = false;
+      if (datasetTablesOk) {
+        const custCheck = await query<{ ok: number }>('SELECT 1 AS ok FROM dataset_customers LIMIT 1');
+        hasCustomerSeed = custCheck.rowCount > 0;
+      }
+
+      const bootstrapOk = !bootstrap.pending && bootstrap.error === null;
+      const txReady = bootstrapOk && coreTablesOk && datasetTablesOk && hasCustomerSeed;
+      const riskReady = txReady && present.has('booking_transaction_risk_assessments') && telemetryTablesOk;
+      const recoveryReady = txReady && present.has('booking_transaction_recovery_advisories') && telemetryTablesOk;
+
       checks = {
         database: 'CONNECTED',
-        transactionEngine: row?.tx ? 'READY' : 'UNAVAILABLE',
-        riskEngine: row?.risk ? 'READY' : 'UNAVAILABLE',
-        recoveryEngine: row?.recovery ? 'READY' : 'UNAVAILABLE'
+        transactionEngine: txReady ? 'READY' : 'UNAVAILABLE',
+        riskEngine: riskReady ? 'READY' : 'UNAVAILABLE',
+        recoveryEngine: recoveryReady ? 'READY' : 'UNAVAILABLE'
       };
     } catch {
       checks = { database: 'UNAVAILABLE', transactionEngine: 'UNAVAILABLE', riskEngine: 'UNAVAILABLE', recoveryEngine: 'UNAVAILABLE' };
@@ -70,6 +114,14 @@ export async function buildApp() {
   await fastify.register(currencyRoutes);
   await fastify.register(datasetRoutes);
   await fastify.register(transactionRoutes);
+  await fastify.register(translateRoutes);
+  await fastify.register(authRoutes);
+  await fastify.register(trapPackRoutes);
+
+  fastify.addHook('onClose', async () => {
+    stopHoldSweeper();
+    await closeRedis();
+  });
 
   return fastify;
 }
@@ -77,7 +129,9 @@ export async function buildApp() {
 export async function startServer() {
   try {
     console.log('--- Starting BookGuard Backend Engine ---');
+    assertAuthConfig();
     await initDb();
+    await ensureDevOperatorAccount();
     await initRedis();
     startHoldSweeper();
 

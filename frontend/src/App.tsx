@@ -1,3 +1,6 @@
+import { setLanguage } from './i18n/domTranslate';
+import { AuthView } from './components/Auth/AuthView';
+import { AuthUser, clearSession, getStoredUser, verifySession } from './services/auth';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Navbar } from './components/Navbar';
 import { SearchCard } from './components/TravellerView/SearchCard';
@@ -6,6 +9,7 @@ import { ReconcilingCard } from './components/TravellerView/ReconcilingCard';
 import { ConfirmedTicketCard } from './components/TravellerView/ConfirmedTicketCard';
 import { RecoveryCard } from './components/TravellerView/RecoveryCard';
 
+import { InventoryView } from './components/Inventory/InventoryView';
 import { InvariantPanel } from './components/OpsDashboard/InvariantPanel';
 import { LiveStateBoard } from './components/OpsDashboard/LiveStateBoard';
 import { CopilotCard } from './components/OpsDashboard/CopilotCard';
@@ -35,12 +39,14 @@ import {
 } from './services/api';
 import { sseManager } from './services/sse';
 import { AiPlannerView } from './components/AiPlanner/AiPlannerView';
-import { DataCatalogView } from './components/DataCatalog/DataCatalogView';
 import { TransactionOpsView } from './components/TransactionOps/TransactionOpsView';
 
-export const App: React.FC = () => {
-  const [currentView, setCurrentView] = useState<'trip_guide' | 'ai_planner' | 'data_catalog' | 'my_trips' | 'sentinel' | 'plugin_sdk' | 'ops' | 'tx_ops' | 'demo'>('ai_planner');
+const AppInner: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLogout }) => {
+  const [currentView, setCurrentView] = useState<'trip_guide' | 'ai_planner' | 'my_trips' | 'sentinel' | 'plugin_sdk' | 'ops' | 'tx_ops' | 'demo' | 'inventory'>('ai_planner');
   const [lang, setLang] = useState<Language>('en');
+
+  // Translate every screen (not just the few components that call translate()) whenever the language changes.
+  useEffect(() => { setLanguage(lang); }, [lang]);
 
   // Inventory & System State
   const [inventoryItems, setInventoryItems] = useState<any[]>([]);
@@ -181,15 +187,33 @@ export const App: React.FC = () => {
   const primaryFlight = inventoryItems.find(item => item.code === 'IX 6534') || inventoryItems[0] || null;
 
   // Handler: Hold a Seat / Room / Vehicle
-  const handleHoldSeat = async (inventoryId?: string) => {
+  const handleHoldSeat = async (inventoryId?: string, item?: any, quantity = 1) => {
     const targetInvId = inventoryId || primaryFlight?.id;
     if (!targetInvId) return;
 
+    // The customer closed the checkout and came back: resume the SAME hold, timer included, instead of starting a new one.
+    let live = currentHold && new Date(currentHold.expiresAt).getTime() > Date.now() ? currentHold : null;
+    if (live) {
+      // Trust the server: only a hold that is still HELD can be resumed (not one already paid, failed or released).
+      const st = await getBookingStatus(live.bookingId).catch(() => null);
+      if (st?.status !== 'HELD') live = null;
+    }
+    if (live && live.inventoryId === targetInvId && Number(live.quantity) === quantity) {
+      setSelectedInventoryItem(item || inventoryItems.find(i => i.id === targetInvId) || selectedInventoryItem);
+      setCurrentBookingId(live.bookingId);
+      setIsCheckoutModalOpen(true);
+      return;
+    }
+
     setIsHolding(true);
     try {
-      const res = await createHold(targetInvId, 1, 45, 'traveller_priya');
+      // A different selection replaces the earlier unpaid hold, so abandoned seats go straight back to stock.
+      if (live) {
+        try { await releaseHold(live.bookingId, 'Customer chose a different option'); } catch { /* the sweeper will expire it */ }
+      }
+      const res = await createHold(targetInvId, quantity, 60, 'traveller_priya');
       if (res.success) {
-        const heldItem = inventoryItems.find(i => i.id === targetInvId) || primaryFlight;
+        const heldItem = item || inventoryItems.find(i => i.id === targetInvId) || primaryFlight;
         setSelectedInventoryItem(heldItem);
         setCurrentHold({
           ...res.hold,
@@ -201,6 +225,8 @@ export const App: React.FC = () => {
       }
     } catch (err: any) {
       if (err.error === 'INSUFFICIENT_INVENTORY') {
+        // Another traveller is holding / has bought the last units: say so plainly instead of failing silently.
+        showToast('⚠️ Not available: another traveller holds or has booked the last unit. If they do not pay within 1 minute it returns to stock.');
         setRecoveryInfo(err.recovery);
         setTravellerStep('FAILED');
       } else {
@@ -340,6 +366,8 @@ export const App: React.FC = () => {
         setLang={setLang}
         oversoldCount={counters?.oversold ?? 0}
         duplicateCount={counters?.duplicateBookings ?? 0}
+        user={user}
+        onLogout={onLogout}
       />
 
       {/* Floating Toast Notification */}
@@ -372,9 +400,19 @@ export const App: React.FC = () => {
         {/* Real-Time Live Activity Ticker Feed */}
         <LiveActivityTicker />
 
+        {/* VIEW 1: TRADITIONAL SEARCH & BOOK (date search, results, checkout) */}
+        {currentView === 'trip_guide' && (
+          <TripGuideView
+            inventoryItems={inventoryItems}
+            onHoldItem={handleHoldSeat}
+            isHolding={isHolding}
+            lang={lang}
+          />
+        )}
+
         {/* AI TRAVEL PLANNER CHATBOT */}
         {currentView === 'ai_planner' && <AiPlannerView />}
-        {currentView === 'data_catalog' && <DataCatalogView />}
+        {currentView === 'inventory' && <InventoryView items={inventoryItems} invariants={invariants} currentUser={user.username} />}
 
 
 
@@ -448,6 +486,23 @@ export const App: React.FC = () => {
       </footer>
     </div>
   );
+};
+
+/** Shows the login screen until someone is logged in; each browser tab has its own login. */
+export const App: React.FC = () => {
+  const [user, setUser] = useState<AuthUser | null>(() => getStoredUser());
+  const [checking, setChecking] = useState(() => getStoredUser() !== null);
+
+  useEffect(() => {
+    if (!checking) return;
+    verifySession().then(u => { if (!u) clearSession(); setUser(u); }).finally(() => setChecking(false));
+  }, [checking]);
+
+  const logout = () => { clearSession(); setUser(null); };
+
+  if (checking) return null;
+  if (!user) return <AuthView onAuthed={setUser} />;
+  return <AppInner key={user.id} user={user} onLogout={logout} />;
 };
 
 export default App;

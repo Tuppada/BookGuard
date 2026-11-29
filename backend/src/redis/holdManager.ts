@@ -6,6 +6,7 @@ import {
   broadcastInventoryUpdate as engineBroadcastInventoryUpdate,
   HoldResult as EngineHoldResult
 } from '../booking/engine.js';
+import { expireTransactionResourceLocks } from '../transactions/reservationLocks.js';
 
 /**
  * Backwards-compatible facade over the booking engine (src/booking/engine.ts).
@@ -37,6 +38,7 @@ export async function broadcastInventoryUpdate(inventoryId?: string): Promise<vo
 }
 
 let sweeperTimer: NodeJS.Timeout | null = null;
+let transactionLockSweeperTimer: NodeJS.Timeout | null = null;
 
 // Initialize Hold Sweeper: Redis TTL events are the fast path; the DB sweep is the safety net.
 export function startHoldSweeper(intervalMs = 3000): void {
@@ -60,9 +62,20 @@ export function startHoldSweeper(intervalMs = 3000): void {
       console.error('[HoldSweeper] Periodic sweep failed:', err);
     }
   }, intervalMs);
+
+  if (transactionLockSweeperTimer) return;
+  transactionLockSweeperTimer = setInterval(async () => {
+    try {
+      await expireTransactionResourceLocks();
+    } catch (err) {
+      console.error('[TransactionLockSweeper] Periodic sweep failed:', err);
+    }
+  }, intervalMs);
 }
 
 export function stopHoldSweeper(): void {
   if (sweeperTimer) clearInterval(sweeperTimer);
   sweeperTimer = null;
+  if (transactionLockSweeperTimer) clearInterval(transactionLockSweeperTimer);
+  transactionLockSweeperTimer = null;
 }

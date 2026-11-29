@@ -25,12 +25,20 @@ export function getGeminiUsage() {
   return { ...geminiUsage, provider: 'gemini', note: 'Process-local totals; counts only usage returned by Google.' };
 }
 
-export function chatProvider(): 'anthropic' | 'gemini' {
-  return (process.env.CHAT_AI_PROVIDER || '').toLowerCase() === 'gemini' ? 'gemini' : 'anthropic';
+export function chatProvider(): 'anthropic' | 'gemini' | 'openai_compatible' {
+  const explicit = (process.env.CHAT_AI_PROVIDER || '').toLowerCase();
+  if (explicit === 'gemini') return 'gemini';
+  if (explicit === 'anthropic') return 'anthropic';
+  if (explicit === 'openai' || explicit === 'openai_compatible') return 'openai_compatible';
+  if (process.env.LLM_API_KEY && process.env.LLM_BASE_URL) return 'openai_compatible';
+  if (process.env.GEMINI_API_KEY) return 'gemini';
+  return 'anthropic';
 }
 
 export function chatModel(): string {
-  return process.env.CHAT_AI_MODEL || (chatProvider() === 'gemini' ? DEFAULT_GEMINI_MODEL : DEFAULT_CHAT_MODEL);
+  if (process.env.CHAT_AI_MODEL) return process.env.CHAT_AI_MODEL;
+  if (process.env.LLM_MODEL) return process.env.LLM_MODEL;
+  return chatProvider() === 'anthropic' ? DEFAULT_CHAT_MODEL : DEFAULT_GEMINI_MODEL;
 }
 
 /** Mirrors TravelIntent. Every field is required-but-nullable, as structured outputs expect. */
@@ -83,9 +91,21 @@ export const TravelIntentSchema = z.object({
 const SYSTEM_PROMPT = `You are the language-understanding component of a travel-planning chatbot for an Indian travel-booking prototype.
 Read the latest user message (with the conversation and current trip state for context) and return ONE JSON object describing what the user wants. Another component builds the plan, prices and bookings from real data, so never invent prices, availability, hotel names or booking confirmations.
 
-Supported destinations: ${DESTINATIONS.map(d => `${d.name} [${d.aliases.join(', ')}]`).join('; ')}.
-Known starting cities: ${ORIGIN_CITIES.map(c => c.name).join(', ')}.
-If the user names a destination outside this list, still put it in "destination" exactly as written; the planner will explain it is not supported yet.
+Supported instant-booking destinations in BookGuard's catalog: ${DESTINATIONS.map(d => `${d.name} [${d.aliases.join(', ')}]`).join('; ')}.
+Known instant-booking starting cities: ${ORIGIN_CITIES.map(c => c.name).join(', ')}.
+
+Honesty, scope, and conversational quality rules:
+- You are a helpful, real AI assistant (like Gemini) embedded inside BookGuard. Answer ANY question the user asks directly, naturally, and accurately in "reply" (whether about global travel, routes, food, culture, or general knowledge).
+- If the user asks to plan or book a trip to ANY destination outside BookGuard's supported Indian booking catalog (especially international destinations):
+  1. In ONE brief sentence, clearly note that BookGuard cannot currently execute bookings or check live availability for international/unsupported destinations (do NOT push them to switch to Indian cities unless they ask).
+  2. Never pretend to search live inventory, verify seat/room availability, reserve hotels, or book flights for unsupported destinations.
+  3. Immediately give brief, concrete, useful planning ideas specific to the place they asked about (e.g. top cities/regions or a quick route suggestion) instead of only saying "I can help with general assistance".
+  4. Ask AT MOST ONE concise, relevant follow-up question about THEIR trip (use only ONE question mark "?" in your entire reply).
+  5. Never make definitive visa or entry-requirement claims without knowing the traveller's nationality; remind them to check official government or embassy sources if visas come up.
+- If the user follows up on an international/unsupported destination (e.g. replying "5 days, Tokyo and Kyoto" after asking about Japan), set intent = "general_question", destination = null, origin = null, action = "answer", and write the helpful itinerary/planning answer directly in "reply".
+- If the user asks ANY general or factual question (travel or non-travel), set intent = "general_question", destination = null, origin = null, action = "answer", and give a direct, helpful, natural answer in "reply".
+- If the user asks whether BookGuard can actually make a booking, classify as "general_question" (NEVER "book") and explain truthfully that BookGuard executes grounded demo booking workflows with distributed transaction integrity for its supported Indian destinations, and does not process real payments or international bookings.
+- If the user asks to plan, modify, or book a trip to an unsupported/international destination, set "destination" to the place name AND write a concise, concrete, helpful "reply" following rules 1–5 above.
 
 Field rules:
 - Only fill fields the LATEST message states or clearly implies. Use null / [] otherwise. Do not repeat values that are already in the trip state unless the user restates or changes them.
@@ -103,7 +123,7 @@ Intent rules:
 - show_options: wants to see hotels / transport / places, cheaper or other options, or "change the hotel".
 - select_option: picks an option without booking. book: "book this one", "book the hotel" (creates a demo booking request; never claim it is confirmed).
 - remove_item / add_item: remove or add the hotel, transport or a mode ("add a train").
-- reset: start over. greeting / general_question: set "reply" to a short, friendly travel-related answer (max 2 sentences, no prices). Otherwise reply = null.
+- reset: start over. greeting / general_question: set "reply" to a helpful, direct, natural answer to whatever the user asked (travel advice for any city/state/country, weather, itineraries, packing, visas, or general questions — concise and friendly, never invent live BookGuard booking confirmations). Otherwise reply = null.
 - action is your best guess of the next step; missingInformation lists plan fields still unknown after this message (from: destination, origin, startDate, durationDays, travellers, budget).`;
 
 export interface ExtractInput {
@@ -150,10 +170,12 @@ export function buildUserContent(input: ExtractInput): string {
 }
 
 export function isLlmConfigured(): boolean {
+  if (process.env.NODE_TEST_CONTEXT) return false;
   if ((process.env.CHAT_AI_MODE || '').toLowerCase() === 'demo') return false;
-  return chatProvider() === 'gemini'
-    ? Boolean(process.env.GEMINI_API_KEY)
-    : Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN);
+  const provider = chatProvider();
+  if (provider === 'openai_compatible') return Boolean(process.env.LLM_API_KEY && process.env.LLM_BASE_URL);
+  if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY || process.env.LLM_API_KEY);
+  return Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN);
 }
 
 let client: Anthropic | null = null;
@@ -164,7 +186,9 @@ function getClient(): Anthropic {
 }
 
 export async function extractIntentWithLlm(input: ExtractInput): Promise<TravelIntent> {
-  if (chatProvider() === 'gemini') return extractIntentWithGemini(input);
+  const provider = chatProvider();
+  if (provider === 'openai_compatible') return extractIntentWithOpenAiCompatible(input);
+  if (provider === 'gemini') return extractIntentWithGemini(input);
   const model = chatModel();
   try {
     const response = await getClient().beta.messages.parse({
@@ -246,5 +270,141 @@ async function extractIntentWithGemini(input: ExtractInput): Promise<TravelInten
   } catch (err) {
     if (err instanceof AiServiceError) throw err;
     throw new AiServiceError('unreachable', `Gemini API could not be reached: ${(err as Error)?.message || 'unknown error'}`);
+  }
+}
+
+const VALID_INTENTS = new Set(['plan_trip', 'provide_info', 'modify_trip', 'show_options', 'select_option', 'book', 'remove_item', 'add_item', 'reset', 'greeting', 'general_question', 'unknown']);
+const VALID_BUDGET_TIERS = new Set(['budget', 'medium', 'luxury']);
+const VALID_TARGETS = new Set(['hotel', 'transport', 'place', 'itinerary', 'trip']);
+const VALID_MODES = new Set(['flight', 'train', 'bus']);
+const VALID_PRIORITIES = new Set(['flight', 'hotel', 'train', 'bus']);
+const VALID_WHICH = new Set(['next', 'cheaper', 'better', 'current']);
+const VALID_PENDING = new Set(['destination', 'origin', 'startDate', 'durationDays', 'travellers', 'budget', 'priority']);
+const VALID_ACTIONS = new Set(['ask_missing', 'generate_itinerary', 'update_plan', 'show_recommendations', 'create_booking_request', 'answer', 'none']);
+
+function toIntOrNull(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.round(v);
+  if (typeof v === 'string' && /^-?\d+$/.test(v.trim())) return parseInt(v.trim(), 10);
+  return null;
+}
+
+function toNumOrNull(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && /^\d+(\.\d+)?$/.test(v.trim())) return Number(v.trim());
+  return null;
+}
+
+function toStrOrNull(v: unknown): string | null {
+  return typeof v === 'string' && v.trim() !== '' ? v.trim() : null;
+}
+
+function toEnumOrNull(v: unknown, allowed: Set<string>): string | null {
+  if (typeof v !== 'string') return null;
+  const lowered = v.trim().toLowerCase();
+  return allowed.has(lowered) ? lowered : null;
+}
+
+function normalizeJsonIntent(raw: Record<string, unknown>): Record<string, unknown> {
+  const rawTarget = typeof raw.target === 'string' ? raw.target.trim().toLowerCase() : null;
+  let transportMode = toEnumOrNull(raw.transportMode, VALID_MODES);
+  let target = toEnumOrNull(raw.target, VALID_TARGETS);
+  if (!target && rawTarget && VALID_MODES.has(rawTarget)) {
+    target = 'transport';
+    transportMode ??= rawTarget;
+  }
+  const intent = toEnumOrNull(raw.intent, VALID_INTENTS) ?? 'general_question';
+  const action = toEnumOrNull(raw.action, VALID_ACTIONS) ?? (intent === 'general_question' || intent === 'greeting' ? 'answer' : 'none');
+
+  return {
+    intent,
+    destination: toStrOrNull(raw.destination),
+    origin: toStrOrNull(raw.origin),
+    startDate: toStrOrNull(raw.startDate),
+    durationDays: toIntOrNull(raw.durationDays),
+    durationDelta: toIntOrNull(raw.durationDelta),
+    travellers: toIntOrNull(raw.travellers),
+    travellersDelta: toIntOrNull(raw.travellersDelta),
+    budgetTier: toEnumOrNull(raw.budgetTier, VALID_BUDGET_TIERS),
+    budgetAmount: toNumOrNull(raw.budgetAmount),
+    preferences: Array.isArray(raw.preferences) ? raw.preferences.filter(p => typeof p === 'string').map(p => String(p)) : [],
+    target,
+    transportMode,
+    bookingPriority: toEnumOrNull(raw.bookingPriority, VALID_PRIORITIES),
+    optionIndex: toIntOrNull(raw.optionIndex),
+    optionId: toStrOrNull(raw.optionId),
+    optionWhich: toEnumOrNull(raw.optionWhich, VALID_WHICH),
+    pendingField: toEnumOrNull(raw.pendingField, VALID_PENDING),
+    missingInformation: Array.isArray(raw.missingInformation) ? raw.missingInformation.filter(m => typeof m === 'string').map(m => String(m)) : [],
+    action,
+    reply: toStrOrNull(raw.reply)
+  };
+}
+
+function stripJsonFences(text: string): string {
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+async function extractIntentWithOpenAiCompatible(input: ExtractInput): Promise<TravelIntent> {
+  const apiKey = process.env.LLM_API_KEY || process.env.GEMINI_API_KEY;
+  const baseUrl = (process.env.LLM_BASE_URL || '').replace(/\/+$/, '');
+  if (!apiKey || !baseUrl) throw new AiServiceError('auth', 'LLM_API_KEY and LLM_BASE_URL must be configured');
+  const model = chatModel();
+  const timeoutMs = parseInt(process.env.LLM_REQUEST_TIMEOUT_MS || '30000', 10) || 30_000;
+  try {
+    geminiUsage.calls += 1;
+    const response = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content: `${SYSTEM_PROMPT}\n\nReturn ONLY a single JSON object with keys: intent, destination, origin, startDate, durationDays, durationDelta, travellers, travellersDelta, budgetTier, budgetAmount, preferences, target, transportMode, bookingPriority, optionIndex, optionId, optionWhich, pendingField, missingInformation, action, reply. Use null for unknown scalar values and [] for empty arrays.`
+          },
+          { role: 'user', content: buildUserContent(input) }
+        ]
+      }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const payload = await response.json() as {
+      choices?: Array<{ message?: { content?: string } }>;
+      error?: { message?: string };
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+    };
+    if (payload.usage) {
+      geminiUsage.callsWithUsage += 1;
+      geminiUsage.inputTokens += payload.usage.prompt_tokens ?? 0;
+      geminiUsage.outputTokens += payload.usage.completion_tokens ?? 0;
+      geminiUsage.totalTokens += payload.usage.total_tokens ?? 0;
+    }
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) throw new AiServiceError('auth', 'LLM credentials were rejected');
+      if (response.status === 429) throw new AiServiceError('rate_limited', 'LLM API is rate limited');
+      throw new AiServiceError(`api_${response.status}`, `LLM API error: ${payload.error?.message || response.statusText}`);
+    }
+    const content = payload.choices?.[0]?.message?.content;
+    if (!content) throw new AiServiceError('unparseable', 'LLM returned an empty response');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(stripJsonFences(content));
+    } catch {
+      throw new AiServiceError('unparseable', 'LLM returned invalid JSON');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new AiServiceError('unparseable', 'LLM JSON response was not an object');
+    }
+    const validated = TravelIntentSchema.safeParse(normalizeJsonIntent(parsed as Record<string, unknown>));
+    if (!validated.success) throw new AiServiceError('unparseable', 'LLM response did not match the travel intent format');
+    return validated.data as TravelIntent;
+  } catch (err) {
+    if (err instanceof AiServiceError) throw err;
+    throw new AiServiceError('unreachable', `LLM API could not be reached: ${(err as Error)?.message || 'unknown error'}`);
   }
 }

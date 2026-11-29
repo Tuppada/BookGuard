@@ -6,6 +6,16 @@ import { config } from '../config.js';
 import { BOOKING_ENGINE_MIGRATION } from './migrations.js';
 import { importKaggleFlightFares } from './kaggleFares.js';
 import { importReferenceData } from './referenceData.js';
+import { initPgliteDatasets } from './pgliteDatasets.js';
+
+export interface InitDbOptions {
+  /** Seed the required dataset_* tables from checked-in CSVs when running in PGlite fallback mode. Defaults to true. */
+  seedPgliteDatasets?: boolean;
+  /** Optional override directory for the BookGuard CSV datasets in PGlite fallback mode. */
+  datasetDir?: string;
+  /** When true, log and record dataset bootstrap failures instead of aborting initDb so callers can inspect degraded /api/health. */
+  allowDegradedDatasetBootstrap?: boolean;
+}
 
 export interface QueryResult<T = any> {
   rows: T[];
@@ -19,12 +29,21 @@ export interface TransactionClient {
 let pgPool: pg.Pool | null = null;
 let pgliteInstance: PGlite | null = null;
 let isPGlite = false;
+let datasetBootstrapPending = false;
+let datasetBootstrapError: string | null = null;
 
-export async function initDb(): Promise<void> {
+export function getDatasetBootstrapState(): { pending: boolean; error: string | null } {
+  return { pending: datasetBootstrapPending, error: datasetBootstrapError };
+}
+
+export async function initDb(options: InitDbOptions = {}): Promise<void> {
+  datasetBootstrapPending = false;
+  datasetBootstrapError = null;
   if (config.databaseUrl) {
+    let pool: pg.Pool | null = null;
     try {
       console.log(`[DB] Attempting connection to PostgreSQL at ${config.databaseUrl.replace(/:[^:@]+@/, ':***@')}...`);
-      const pool = new pg.Pool({
+      pool = new pg.Pool({
         connectionString: config.databaseUrl,
         connectionTimeoutMillis: 3000
       });
@@ -38,6 +57,7 @@ export async function initDb(): Promise<void> {
       await importReferenceData();
       return;
     } catch (err) {
+      if (pool) await pool.end().catch(() => {});
       console.warn('[DB] Native PostgreSQL connection failed, falling back to embedded PGlite WASM engine:', (err as Error).message);
     }
   }
@@ -61,6 +81,23 @@ export async function initDb(): Promise<void> {
 
   // Apply schema & seed if fresh
   await applySchemaAndSeed();
+
+  // Initialize required dataset_* tables deterministically from checked-in CSVs before reporting READY.
+  if (options.seedPgliteDatasets !== false) {
+    datasetBootstrapPending = true;
+    try {
+      await initPgliteDatasets({ datasetDir: options.datasetDir });
+      datasetBootstrapError = null;
+    } catch (err) {
+      datasetBootstrapError = err instanceof Error ? err.message : String(err);
+      console.error('[DB] PGlite dataset initialization failed:', datasetBootstrapError);
+      if (!options.allowDegradedDatasetBootstrap) {
+        throw err;
+      }
+    } finally {
+      datasetBootstrapPending = false;
+    }
+  }
 }
 
 /** Applies the idempotent booking-engine migration (no-op on a fresh schema.sql). */
@@ -209,4 +246,7 @@ export async function closeDb(): Promise<void> {
     await pgliteInstance.close();
     pgliteInstance = null;
   }
+  isPGlite = false;
+  datasetBootstrapPending = false;
+  datasetBootstrapError = null;
 }

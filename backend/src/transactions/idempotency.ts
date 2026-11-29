@@ -11,9 +11,24 @@ export type TransactionIdempotencyBegin =
 const MAX_KEY_LENGTH = 128;
 const STALE_IN_PROGRESS_SECONDS = 60;
 const POLL_INTERVAL_MS = 25;
+const TTL_HOURS = 24;
 
 export function hashPayload(scope: TransactionIdempotencyScope, payload: unknown): string {
-  return crypto.createHash('sha256').update(`${scope}:${JSON.stringify(payload ?? null)}`).digest('hex');
+  const canonicalize = (value: unknown, isRoot = false): unknown => {
+    if (Array.isArray(value)) return value.map(item => (item === undefined ? null : canonicalize(item)));
+    if (value && typeof value === 'object') {
+      const source = value as Record<string, unknown>;
+      return Object.keys(source).sort().reduce<Record<string, unknown>>((result, key) => {
+        if (source[key] === undefined) return result;
+        if (isRoot && key === 'idempotencyKey') return result;
+        result[key] = canonicalize(source[key]);
+        return result;
+      }, {});
+    }
+    return value ?? null;
+  };
+  const canonical = JSON.stringify(canonicalize(payload ?? null, true));
+  return crypto.createHash('sha256').update(`${scope}:${canonical}`).digest('hex');
 }
 
 export function readIdempotencyKey(headers: Record<string, unknown>, body?: any): string | undefined {
@@ -37,16 +52,21 @@ export async function beginTransactionIdempotency(
   scope: TransactionIdempotencyScope = 'transaction',
   waitMs = 30_000
 ): Promise<TransactionIdempotencyBegin> {
+  await query(
+    `DELETE FROM idempotency_keys
+     WHERE expires_at <= CURRENT_TIMESTAMP
+       AND state = 'COMPLETED'`
+  );
   const requestHash = hashPayload(scope, payload);
   const deadline = Date.now() + waitMs;
 
   for (;;) {
     const inserted = await query(
-      `INSERT INTO idempotency_keys (key, scope, request_hash, state, status_code, response_body)
-       VALUES ($1, $2, $3, 'IN_PROGRESS', 0, '{}'::jsonb)
+      `INSERT INTO idempotency_keys (key, scope, request_hash, state, status_code, response_body, expires_at)
+       VALUES ($1, $2, $3, 'IN_PROGRESS', 0, '{}'::jsonb, CURRENT_TIMESTAMP + make_interval(hours => $4))
        ON CONFLICT (key) DO NOTHING
        RETURNING key`,
-      [key, scope, requestHash]
+      [key, scope, requestHash, TTL_HOURS]
     );
     if (inserted.rows.length > 0) return { kind: 'new' };
 
@@ -112,7 +132,9 @@ export async function completeTransactionIdempotency(
 ): Promise<any> {
   const res = await query<{ response_body: any }>(
     `UPDATE idempotency_keys
-     SET state = 'COMPLETED', status_code = $2, response_body = $3::jsonb, updated_at = CURRENT_TIMESTAMP
+     SET state = 'COMPLETED', status_code = $2, response_body = $3::jsonb,
+         updated_at = CURRENT_TIMESTAMP,
+         expires_at = CURRENT_TIMESTAMP + INTERVAL '24 hours'
      WHERE key = $1
      RETURNING response_body`,
     [key, statusCode, JSON.stringify(body)]

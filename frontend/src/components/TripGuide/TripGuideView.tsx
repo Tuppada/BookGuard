@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { 
   Plane, 
   Train, 
@@ -19,24 +19,39 @@ import {
 } from 'lucide-react';
 import { Language, translate } from '../../i18n';
 import { RealTimeSearchHero } from '../TravelPortal/RealTimeSearchHero';
+import { liveSearchInventory } from '../../services/api';
 
 interface TripGuideViewProps {
   inventoryItems: any[];
-  onHoldItem: (inventoryId: string) => void;
+  onHoldItem: (inventoryId: string, item?: any, quantity?: number) => void;
   isHolding: boolean;
   lang: Language;
 }
 
 export const TripGuideView: React.FC<TripGuideViewProps> = ({
-  inventoryItems,
+  inventoryItems: baseItems,
   onHoldItem,
   isHolding,
   lang
 }) => {
   const [activeCategory, setActiveCategory] = useState<string>('all');
-  const [searchFilter, setSearchFilter] = useState<{ origin?: string; destination?: string } | null>(null);
+  const [searchFilter, setSearchFilter] = useState<{ origin?: string; destination?: string; date?: string } | null>(null);
   const [sortBy, setSortBy] = useState<'default' | 'price_asc' | 'price_desc' | 'available_desc'>('default');
   const [tripCart, setTripCart] = useState<any[]>([]);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const [qtyById, setQtyById] = useState<Record<string, number>>({});
+  const qtyFor = (item: any) => Math.min(qtyById[item.id] ?? 1, Math.max(1, item.available_quantity), 6);
+  const [liveItems, setLiveItems] = useState<any[]>([]);
+  const [liveStatus, setLiveStatus] = useState<string | null>(null);
+
+  // Live SerpApi listings are held in the same inventory table; the shared list (kept fresh over SSE) wins on conflicts.
+  const inventoryItems = useMemo(() => {
+    const ids = new Set(baseItems.map(i => i.id));
+    return [...baseItems, ...liveItems.filter(i => !ids.has(i.id))];
+  }, [baseItems, liveItems]);
+
+  // Inventory dates may come back as a bare date or a full timestamp; compare on the date part only.
+  const toDateOnly = (value: string) => (value || '').slice(0, 10);
 
   // Intelligent multi-modal filtering
   let filteredItems = inventoryItems.filter(item => {
@@ -45,7 +60,12 @@ export const TripGuideView: React.FC<TripGuideViewProps> = ({
       return false;
     }
 
-    // 2. Hotel Destination Matching (Hotels are stays located in destination city)
+    // 2. Departure Date Matching
+    if (searchFilter?.date && toDateOnly(item.travel_date) !== searchFilter.date) {
+      return false;
+    }
+
+    // 3. Hotel Destination Matching (Hotels are stays located in destination city)
     if (item.resource_type === 'hotel') {
       if (searchFilter?.destination && searchFilter.destination !== 'all') {
         const targetCity = searchFilter.destination.toUpperCase();
@@ -54,7 +74,7 @@ export const TripGuideView: React.FC<TripGuideViewProps> = ({
       return true;
     }
 
-    // 3. Travel Route Matching (Flights, Trains, Buses, Packages)
+    // 4. Travel Route Matching (Flights, Trains, Buses, Packages)
     if (searchFilter?.origin && searchFilter.origin !== 'all') {
       if (item.origin.toUpperCase() !== searchFilter.origin.toUpperCase()) {
         return false;
@@ -68,7 +88,7 @@ export const TripGuideView: React.FC<TripGuideViewProps> = ({
     return true;
   });
 
-  // Check for alternative travel options on the same route in other modes
+  // Check for alternative travel options on the same route (other modes, or other dates) when the exact search has no matches
   const sameRouteOtherModes = (searchFilter && filteredItems.length === 0) ? inventoryItems.filter(item => {
     if (item.resource_type === 'hotel') return false;
     const matchOrigin = !searchFilter.origin || searchFilter.origin === 'all' || item.origin.toUpperCase() === searchFilter.origin.toUpperCase();
@@ -93,9 +113,25 @@ export const TripGuideView: React.FC<TripGuideViewProps> = ({
     itemsToDisplay.sort((a, b) => b.available_quantity - a.available_quantity);
   }
 
-  const handleSearch = (params: { resource_type: string; origin: string; destination: string }) => {
+  const handleSearch = (params: { resource_type: string; origin: string; destination: string; date?: string }) => {
     setActiveCategory(params.resource_type);
-    setSearchFilter({ origin: params.origin, destination: params.destination });
+    setSearchFilter({ origin: params.origin, destination: params.destination, date: params.date });
+    if (params.date) {
+      setLiveStatus('Searching live Google Flights & Hotels via SerpApi…');
+      liveSearchInventory({ resource_type: params.resource_type, origin: params.origin, destination: params.destination, date: params.date })
+        .then(res => {
+          if (!res?.success) { setLiveStatus(null); return; }
+          setLiveItems(prev => [...prev.filter(p => !res.items.some((n: any) => n.id === p.id)), ...res.items]);
+          setLiveStatus(!res.live?.configured
+            ? 'SerpApi key not configured – showing local inventory only'
+            : res.live.listingsSynced > 0 ? `Live results from SerpApi · ${res.live.listingsSynced} listings` : 'No live SerpApi results for this search – showing local inventory');
+        })
+        .catch(() => setLiveStatus('Live search unavailable – showing local inventory'));
+    }
+    // Results render below the search console; bring them into view once the new search lands.
+    requestAnimationFrame(() => {
+      resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
   };
 
   const handleClearFilters = () => {
@@ -226,8 +262,12 @@ export const TripGuideView: React.FC<TripGuideViewProps> = ({
         </div>
       )}
 
+      {/* Live search status */}
+      {liveStatus && (
+        <div style={{ color: '#38bdf8', fontSize: '0.82rem', fontWeight: 600, padding: '0 4px' }}>{liveStatus}</div>
+      )}
       {/* Results Header with Sorting and Filter Status */}
-      <div style={{
+      <div ref={resultsRef} style={{
         display: 'flex',
         justifyContent: 'space-between',
         alignItems: 'center',
@@ -350,6 +390,17 @@ export const TripGuideView: React.FC<TripGuideViewProps> = ({
                     }}>
                       {item.available_quantity === 1 ? '🔥 ONLY 1 LEFT' : `${item.available_quantity} available`}
                     </span>
+                    {String(item.id).startsWith('serp_') && (
+                      <span style={{ color: '#38bdf8', fontSize: '0.74rem', fontWeight: 700, background: 'rgba(56,189,248,0.12)', padding: '3px 8px', borderRadius: 4 }}>
+                        🔴 Live · SerpApi
+                      </span>
+                    )}
+                    {item.held_quantity > 0 && (
+                      <span title="Held by travellers who are paying; returns to stock if the 1-minute window lapses"
+                        style={{ color: '#fbbf24', fontSize: '0.74rem', fontWeight: 700, background: 'rgba(251,191,36,0.12)', padding: '3px 8px', borderRadius: 4 }}>
+                        ⏳ {item.held_quantity} on hold
+                      </span>
+                    )}
                   </div>
 
                   {/* Title & Route */}
@@ -420,8 +471,20 @@ export const TripGuideView: React.FC<TripGuideViewProps> = ({
                       {inCart ? <Trash2 size={16} /> : <Plus size={16} />}
                     </button>
 
+                    <select
+                      aria-label={item.resource_type === 'hotel' ? 'Number of rooms' : 'Number of travellers'}
+                      value={qtyFor(item)}
+                      disabled={item.available_quantity < 1}
+                      onChange={e => setQtyById(prev => ({ ...prev, [item.id]: Number(e.target.value) }))}
+                      style={{ padding: '9px 8px', borderRadius: 10, background: '#0f172a', color: '#f8fafc', border: '1px solid rgba(255,255,255,0.18)', fontWeight: 700, fontSize: '0.85rem' }}
+                    >
+                      {Array.from({ length: Math.min(6, Math.max(1, item.available_quantity)) }, (_, n) => n + 1).map(n => (
+                        <option key={n} value={n}>{n} {item.resource_type === 'hotel' ? (n === 1 ? 'room' : 'rooms') : (n === 1 ? 'traveller' : 'travellers')}</option>
+                      ))}
+                    </select>
+
                     <button
-                      onClick={() => onHoldItem(item.id)}
+                      onClick={() => onHoldItem(item.id, item, qtyFor(item))}
                       disabled={isHolding || item.available_quantity < 1}
                       style={{
                         display: 'flex',
@@ -533,7 +596,7 @@ export const TripGuideView: React.FC<TripGuideViewProps> = ({
               </div>
 
               <button
-                onClick={() => onHoldItem(tripCart[0]?.id)}
+                onClick={() => onHoldItem(tripCart[0]?.id, tripCart[0])}
                 disabled={isHolding}
                 style={{
                   width: '100%',

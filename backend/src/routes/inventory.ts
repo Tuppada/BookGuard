@@ -1,6 +1,12 @@
 import { FastifyInstance, FastifyPluginOptions } from 'fastify';
 import { query } from '../db/client.js';
-import { checkInvariants } from '../booking/engine.js';
+import { checkInvariants, sweepExpiredHolds } from '../booking/engine.js';
+import { syncFlights, syncHotels, isSerpConfigured } from '../providers/serpapi.js';
+
+const CITY_NAMES: Record<string, string> = {
+  GOI: 'Goa', BLR: 'Bengaluru', BOM: 'Mumbai', DEL: 'Delhi', JAI: 'Jaipur', COK: 'Kochi', MAA: 'Chennai',
+  HYD: 'Hyderabad', CCU: 'Kolkata', PNQ: 'Pune', AMD: 'Ahmedabad', TRV: 'Thiruvananthapuram'
+};
 
 export default async function inventoryRoutes(fastify: FastifyInstance, _opts: FastifyPluginOptions) {
   // Historical Kaggle fares are for route-price context only; they are never inventory.
@@ -30,10 +36,11 @@ export default async function inventoryRoutes(fastify: FastifyInstance, _opts: F
 
   // Get all inventory items with invariant verification
   fastify.get('/api/inventory', async (_req, reply) => {
+    await sweepExpiredHolds(); // release lapsed holds now so stock is never stale
     const res = await query(`
-      SELECT 
-        id, resource_type, code, name, origin, destination, 
-        travel_date, departure_time, arrival_time, price,
+      SELECT
+        id, resource_type, code, name, origin, destination,
+        travel_date::text AS travel_date, departure_time, arrival_time, price,
         total_quantity, available_quantity, held_quantity, confirmed_quantity,
         (available_quantity + held_quantity + confirmed_quantity = total_quantity) AS invariant_valid,
         CASE WHEN available_quantity < 0 THEN 1 ELSE 0 END AS oversold
@@ -56,8 +63,12 @@ export default async function inventoryRoutes(fastify: FastifyInstance, _opts: F
       date,
       min_price,
       max_price,
+      check_out,
+      live,
       sort_by = 'departure_asc'
     } = req.query as {
+      check_out?: string;
+      live?: string;
       resource_type?: string;
       origin?: string;
       destination?: string;
@@ -67,10 +78,23 @@ export default async function inventoryRoutes(fastify: FastifyInstance, _opts: F
       sort_by?: string;
     };
 
+    await sweepExpiredHolds();
+    // Live SerpApi results are mirrored into inventory first, so holds/expiry apply to them too.
+    let liveCount = 0;
+    if (live === '1' && date) {
+      const t = resource_type ?? 'all';
+      if ((t === 'all' || t === 'flight') && origin && destination) liveCount += await syncFlights(origin, destination, date);
+      if ((t === 'all' || t === 'hotel') && (destination || origin)) {
+        const city = (destination || origin)!.toUpperCase();
+        const out = check_out || new Date(Date.parse(date) + 86400000).toISOString().slice(0, 10);
+        liveCount += await syncHotels(CITY_NAMES[city] ?? city, city, date, out);
+        liveCount += await syncHotels(CITY_NAMES[city] ?? city, city, date, out, true); // vacation rentals (Airbnb-style)
+      }
+    }
     let sql = `
-      SELECT 
-        id, resource_type, code, name, origin, destination, 
-        travel_date, departure_time, arrival_time, price,
+      SELECT
+        id, resource_type, code, name, origin, destination,
+        travel_date::text AS travel_date, departure_time, arrival_time, price,
         total_quantity, available_quantity, held_quantity, confirmed_quantity,
         (available_quantity + held_quantity + confirmed_quantity = total_quantity) AS invariant_valid,
         CASE WHEN available_quantity < 0 THEN 1 ELSE 0 END AS oversold
@@ -125,6 +149,7 @@ export default async function inventoryRoutes(fastify: FastifyInstance, _opts: F
       success: true,
       query: { resource_type, origin, destination, date, sort_by },
       totalResults: res.rows.length,
+      live: { requested: live === '1', configured: isSerpConfigured(), source: 'serpapi', listingsSynced: liveCount },
       items: res.rows
     });
   });
@@ -228,6 +253,43 @@ export default async function inventoryRoutes(fastify: FastifyInstance, _opts: F
       violations: engineCheck.violations,
       ledger: engineCheck.ledger
     });
+  });
+
+  // Booking activity feed for the Inventory page: one row per booking with its current status.
+  fastify.get('/api/inventory/bookings', async (req, reply) => {
+    await sweepExpiredHolds();
+    const { limit = '100' } = req.query as { limit?: string };
+    const res = await query(
+      `SELECT b.id AS "bookingId", b.status, b.total_amount AS "totalAmount",
+              b.created_at AS "createdAt", b.updated_at AS "updatedAt",
+              h.quantity, h.expires_at AS "expiresAt", h.status AS "holdStatus",
+              i.id AS "inventoryId", i.name, i.code, i.resource_type AS "resourceType", i.origin, i.destination,
+              e.reason AS "lastReason", COALESCE(t.username, t.name) AS "bookedBy", b.traveller_id AS "travellerId"
+       FROM bookings b
+       LEFT JOIN travellers t ON t.id = b.traveller_id
+       LEFT JOIN holds h ON h.booking_id = b.id
+       LEFT JOIN inventory i ON i.id = h.inventory_id
+       LEFT JOIN LATERAL (
+         SELECT reason FROM booking_events WHERE booking_id = b.id ORDER BY created_at DESC LIMIT 1
+       ) e ON TRUE
+       ORDER BY b.created_at DESC LIMIT $1`,
+      [Math.min(Math.max(parseInt(limit, 10) || 100, 1), 500)]
+    );
+    return reply.send({ success: true, bookings: res.rows });
+  });
+
+  // Every active hold with its expiry, so the Inventory page can show live release countdowns.
+  fastify.get('/api/inventory/holds/active', async (_req, reply) => {
+    await sweepExpiredHolds();
+    const res = await query(
+      `SELECT h.hold_id AS "holdId", h.booking_id AS "bookingId", h.inventory_id AS "inventoryId", h.quantity,
+              h.expires_at AS "expiresAt", COALESCE(t.username, t.name) AS "heldBy"
+       FROM v_active_holds h
+       JOIN bookings b ON b.id = h.booking_id
+       JOIN travellers t ON t.id = b.traveller_id
+       ORDER BY h.expires_at ASC`
+    );
+    return reply.send({ success: true, holds: res.rows });
   });
 
   // Single inventory item with live counters and active holds

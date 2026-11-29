@@ -6,6 +6,9 @@
 
 By unifying **PostgreSQL database-backed reservation locks**, a **backward-compensating Saga orchestration engine**, a **durable HTTP idempotency interceptor**, a **deterministic heuristic risk engine**, and an **explainable human-in-the-loop recovery advisor**, BookGuard guarantees zero double-bookings, atomic rollbacks under failure, and safe inventory quarantine when compensations fail.
 
+> 🇮🇳 **Currently supporting domestic travel across India.**
+> BookGuard's current prototype focuses on Indian destinations, with international travel support planned for future expansion.
+
 ---
 
 ## 📑 Table of Contents
@@ -77,8 +80,10 @@ By unifying **PostgreSQL database-backed reservation locks**, a **backward-compe
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                    PostgreSQL Relational Storage Layer                      │
-│   - Transaction Engine: 7 tables (transactions, items, locks, events...)    │
-│   - Seeded Research Datasets: 21 tables (500 flights, 580 hotels, etc.)    │
+│   - Transaction Engine: 9 tables (transactions, items, locks, providers,   │
+│     payments, events, risk assessments, recovery advisories, idempotency)  │
+│   - Seeded Research Datasets: 21 tables in Postgres (10 core dataset_*     │
+│     tables loaded automatically in PGlite fallback mode)                   │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -95,13 +100,15 @@ BookGuard/
 │   │   │   └── recoveryAdvisor.ts       # Rule-based recovery advisor (Phase 6B)
 │   │   ├── db/                          # Database client, migrations, schema
 │   │   ├── experiments/                 # Phase 8 runners & Phase 9 evaluation engine
-│   │   │   ├── framework.ts             # Harness, metrics, isolation, and reporter
-│   │   │   ├── suite.ts                 # 15 research experiment definitions
+│   │   │   ├── runner.ts                # Experiment harness and execution driver
+│   │   │   ├── scenarios.ts             # 15 research experiment definitions (E01–E15)
+│   │   │   ├── isolation.ts             # Database isolation and namespace cleanup
+│   │   │   ├── measure.ts               # Latency, lock, and invariant metrics
 │   │   │   └── evaluate.ts              # Phase 9 SVG chart generators & analysis
 │   │   ├── providers/                   # Dataset-backed mock provider adapters
-│   │   ├── routes/                      # REST endpoints (/api/transactions, /api/datasets)
+│   │   ├── routes/                      # REST endpoints (/api/transactions, /api/auth, /api/datasets)
 │   │   ├── scripts/                     # CLI runners (runExperiments, evaluateExperiments)
-│   │   ├── tests/                       # Automated test suites (95 tests passing)
+│   │   ├── tests/                       # Automated test suites (193 backend tests)
 │   │   └── transactions/                # Saga engine, locking, state machine, payment
 │   └── package.json
 ├── frontend/                             # React + Vite + TypeScript dashboard
@@ -148,14 +155,14 @@ cd ../frontend && npm install
 cd backend
 npm run dev
 ```
-*The backend starts on `http://localhost:3000`. If PostgreSQL is not running on port 5433, it automatically falls back to an embedded in-memory PostgreSQL engine (PGlite WASM) with all SQL schemas and datasets seeded automatically.*
+*The backend starts on `http://localhost:3001` by default (or the configured `PORT`). If PostgreSQL is unavailable, it automatically falls back to an embedded in-memory PostgreSQL engine (PGlite WASM) with all SQL schemas and datasets seeded automatically.*
 
 ### 3. Start the Frontend Dashboard
 ```bash
 cd frontend
 npm run dev
 ```
-*Open your browser to `http://localhost:5173/transaction-ops`.*
+*Open your browser to `http://localhost:3000` (Vite proxies `/api` to `http://localhost:3001`), sign in, and open the **Transaction Ops** tab.*
 
 ---
 
@@ -164,16 +171,18 @@ npm run dev
 BookGuard supports both **Docker-hosted native PostgreSQL** and **Embedded In-Memory PostgreSQL (PGlite)**:
 
 - **Connection URL**: `postgresql://postgres:postgrespassword@localhost:5433/bookguard?schema=public`
-- **7 Transaction Engine Tables**:
+- **9 Transaction Engine Tables**:
   - `booking_transactions`
   - `booking_transaction_items`
   - `booking_resource_locks`
   - `booking_transaction_providers`
+  - `booking_transaction_payments`
   - `booking_transaction_events`
   - `booking_transaction_risk_assessments`
   - `booking_transaction_recovery_advisories`
-- **21 Seeded Research Dataset Tables**:
-  - `dataset_hotels` (580 rows), `dataset_flights` (500 rows), `dataset_activities` (500 rows), `dataset_vehicles` (500 rows), `dataset_customers` (1000 rows), `dataset_booking_records` (4000 rows), etc.
+  - `idempotency_keys`
+- **Seeded Research Dataset Tables**:
+  - Native PostgreSQL seeds all 21 `dataset_*` tables via Prisma; PGlite fallback automatically loads the 10 core `dataset_*` tables (`6,380` rows from `dataset/bookguard_*.csv`) required by transactions, risk scoring, recovery advisories, and demo scenarios.
 
 To initialize or verify the PostgreSQL database:
 ```bash
@@ -189,7 +198,7 @@ BookGuard includes four built-in, deterministic demo scenarios accessible direct
 
 1. **Successful Multi-Provider Booking**:
    - Submits a bundled Hotel + Flight + Transport booking.
-   - Demonstrates risk scoring (`LOW`, 30/100), provisional locking (`ACTIVE`), forward provider reservations, two-phase payment (authorize $\to$ capture), and promotion to permanent `CONFIRMED` locks.
+   - Demonstrates risk scoring (`LOW`, 30/100), provisional locking (`ACTIVE`), forward provider reservations, payment authorization, provider confirmations, capture, and promotion to permanent `CONFIRMED` locks.
 2. **Provider Failure & Automatic Rollback**:
    - Transport provider fails during forward reservation.
    - Demonstrates immediate halt, reverse LIFO compensation (Flight cancelled $\to$ Hotel cancelled), payment voiding, and lock release (`RELEASED`).
@@ -207,14 +216,14 @@ BookGuard includes four built-in, deterministic demo scenarios accessible direct
 
 BookGuard maintains a comprehensive, non-flaky automated test suite covering all layers:
 
-### Running All Backend Tests (95 passing tests)
+### Running Backend Tests
 ```bash
 cd backend
 npm test
 ```
 *Executes transaction phase tests, Saga orchestration, API idempotency, risk scoring, recovery advisories, dashboard endpoints, experiment runners, and Phase 9 evaluation parsers.*
 
-### Running Frontend Tests (35 passing tests)
+### Running Frontend Tests
 ```bash
 cd frontend
 npm test

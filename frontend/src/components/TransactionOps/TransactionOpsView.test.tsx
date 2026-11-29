@@ -72,6 +72,7 @@ describe('TransactionOpsView', () => {
     const count = fetchMock.mock.calls.length;
     await new Promise(r => setTimeout(r, 60));
     expect(fetchMock.mock.calls.length).toBe(count);
+    expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('/api/inventory/bookings'))).toBe(true);
   });
 
   it('2. shows health status from GET /api/health', async () => {

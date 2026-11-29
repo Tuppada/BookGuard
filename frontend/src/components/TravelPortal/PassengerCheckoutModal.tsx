@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { convertCurrency } from '../../services/api';
+import { getStoredUser } from '../../services/auth';
 import { 
   X, 
   ShieldCheck, 
@@ -18,6 +19,11 @@ import {
   Zap,
   Wallet
 } from 'lucide-react';
+
+interface Pax {
+  name: string; email: string; phone: string; age: string; gender: string;
+  seatPreference: string; idType: string; idNumber: string;
+}
 
 interface PassengerCheckoutModalProps {
   item: any;
@@ -40,6 +46,7 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
   onPaymentFailure,
   isProcessing
 }) => {
+  const quantity = Math.max(1, Number(hold?.quantity ?? 1));
   const [step, setStep] = useState<'details' | 'payment'>('details');
   const [secondsRemaining, setSecondsRemaining] = useState(0);
   const [expiryMessage, setExpiryMessage] = useState('');
@@ -49,11 +56,11 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
 
   useEffect(() => {
     if (!isOpen || !item) return;
-    const amount = Number(item.price) * 1.05;
+    const amount = Number(item.price) * quantity * 1.05;
     convertCurrency(amount, currency)
       .then(result => setConverted(result.success ? { convertedAmount: result.convertedAmount, symbol: result.symbol } : null))
       .catch(() => setConverted(null));
-  }, [isOpen, item, currency]);
+  }, [isOpen, item, currency, quantity]);
 
   useEffect(() => {
     if (!isOpen || !hold?.expiresAt) return;
@@ -73,51 +80,93 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
     return () => window.clearInterval(timer);
   }, [isOpen, hold?.expiresAt]);
 
-  // Passenger Form State
-  const [fullName, setFullName] = useState('Priya Sharma');
-  const [email, setEmail] = useState('priya.sharma@gmail.com');
-  const [phone, setPhone] = useState('+91 98765 43210');
-  const [age, setAge] = useState('28');
-  const [gender, setGender] = useState('Female');
-  const [seatPreference, setSeatPreference] = useState('Window Seat');
-  const [idType, setIdType] = useState('Aadhaar Card');
-  const [idNumber, setIdNumber] = useState('XXXX-XXXX-4091');
+  // One form per seat/room held. Passenger 1 is the primary contact (email + phone for the e-ticket).
+  const blankPax = (i: number): Pax => i === 0
+    ? { name: getStoredUser()?.name ?? 'Priya Sharma', email: getStoredUser()?.email ?? 'priya.sharma@gmail.com', phone: '+91 98765 43210', age: '28', gender: 'Female', seatPreference: 'Window Seat', idType: 'Aadhaar Card', idNumber: 'XXXX-XXXX-4091' }
+    : { name: '', email: '', phone: '', age: '', gender: 'Female', seatPreference: 'Window Seat', idType: 'Aadhaar Card', idNumber: '' };
+  const [pax, setPax] = useState<Pax[]>(() => Array.from({ length: quantity }, (_, i) => blankPax(i)));
+  useEffect(() => {
+    setPax(prev => Array.from({ length: quantity }, (_, i) => prev[i] ?? blankPax(i)));
+  }, [quantity, hold?.holdId]);
+  const updatePax = (i: number, patch: Partial<Pax>) =>
+    setPax(prev => prev.map((p, idx) => (idx === i ? { ...p, ...patch } : p)));
 
   // Payment Form State
   const [paymentMethod, setPaymentMethod] = useState<'wallet' | 'upi_qr' | 'upi_id' | 'card' | 'netbanking'>('upi_qr');
   const [upiId, setUpiId] = useState('priyasharma@okhdfcbank');
-  const [cardNumber, setCardNumber] = useState('4532 •••• •••• 8821');
+  const [cardNumber, setCardNumber] = useState('4532 1234 5678 8821');
   const [cardExpiry, setCardExpiry] = useState('08/29');
-  const [cardCvv, setCardCvv] = useState('•••');
+  const [cardCvv, setCardCvv] = useState('123');
   const [bankName, setBankName] = useState('HDFC Bank');
+
+  // Passenger fields must match their expected shape (letters for name, digits for phone, etc.);
+  // wrong input is rejected with an inline error until corrected.
+  const paxErrors = pax.map((p, i) => {
+    const name = p.name.trim();
+    const phoneDigits = p.phone.replace(/[\s()-]/g, '');
+    const ageNum = Number(p.age.trim());
+    return {
+      name: name.length === 0 ? 'Full name is required.'
+        : !/^[A-Za-z][A-Za-z .'-]*$/.test(name) ? 'Name must contain letters only, no numbers or symbols.' : '',
+      email: i > 0 ? '' : p.email.trim().length === 0 ? 'Email is required.'
+        : !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(p.email.trim()) ? 'Enter a valid email address (e.g. name@example.com).' : '',
+      phone: i > 0 ? '' : phoneDigits.length === 0 ? 'Phone number is required.'
+        : !/^\+?\d{10,13}$/.test(phoneDigits) ? 'Phone number must contain digits only (10-13 digits, optional country code).' : '',
+      age: p.age.trim().length === 0 ? ''
+        : (!/^\d+$/.test(p.age.trim()) || ageNum < 1 || ageNum > 120) ? 'Age must be a number between 1 and 120.' : '',
+      idNumber: p.idNumber.trim().length === 0 ? 'ID number is required.' : ''
+    };
+  });
+  const detailsValid = paxErrors.every(e => !e.name && !e.email && !e.phone && !e.age && !e.idNumber);
+
+  // Card fields must be numeric; letters or other characters are rejected until corrected.
+  const cardNumberDigits = cardNumber.replace(/\s/g, '');
+  const cardNumberError = cardNumberDigits.length === 0
+    ? 'Card number is required.'
+    : !/^\d+$/.test(cardNumberDigits)
+      ? 'Card number must contain digits only, no letters or symbols.'
+      : (cardNumberDigits.length < 13 || cardNumberDigits.length > 19)
+        ? 'Card number must be 13-19 digits.'
+        : '';
+  const cardExpiryError = cardExpiry.length === 0
+    ? 'Expiry date is required.'
+    : !/^(0[1-9]|1[0-2])\/\d{2}$/.test(cardExpiry)
+      ? 'Enter expiry as MM/YY using digits only.'
+      : '';
+  const cardCvvError = cardCvv.length === 0
+    ? 'CVV is required.'
+    : !/^\d{3,4}$/.test(cardCvv)
+      ? 'CVV must be 3-4 digits, no letters.'
+      : '';
+  const cardDetailsValid = !cardNumberError && !cardExpiryError && !cardCvvError;
+  const upiIdTrimmed = upiId.trim();
+  const upiIdError = upiIdTrimmed.length === 0
+    ? 'UPI ID is required.'
+    : !/^[\w.-]{2,256}@[A-Za-z]{2,64}$/.test(upiIdTrimmed)
+      ? 'Enter a valid UPI ID (e.g. name@bank).'
+      : '';
+  const paymentMethodValid =
+    (paymentMethod !== 'card' || cardDetailsValid) &&
+    (paymentMethod !== 'upi_id' || !upiIdError);
 
   if (!isOpen || !item) return null;
 
-  const basePrice = parseFloat(item.price);
+  const unitPrice = parseFloat(item.price);
+  const basePrice = unitPrice * quantity;
   const taxAmount = Math.round(basePrice * 0.05); // 5% GST
   const totalAmount = basePrice + taxAmount;
   const timerText = `${String(Math.floor(secondsRemaining / 60)).padStart(2, '0')}:${String(secondsRemaining % 60).padStart(2, '0')}`;
 
   const handleProceedToPayment = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fullName || !email || !phone) {
-      alert('Please fill in passenger name, email, and phone number.');
-      return;
-    }
+    if (!detailsValid) return;
     setStep('payment');
   };
 
   const handleFinalPayment = async () => {
-    const passengerData = {
-      name: fullName,
-      email,
-      phone,
-      age,
-      gender,
-      seatPreference,
-      idType,
-      idNumber
-    };
+    if (!paymentMethodValid) return;
+    // Top-level fields describe the primary passenger (existing contract); `passengers` carries everyone.
+    const passengerData = { ...pax[0], passengers: pax, quantity };
 
     const paymentData = {
       method: paymentMethod === 'upi_qr' ? 'UPI (QR Scan)' : 
@@ -177,10 +226,6 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
               }}>
                 STEP {step === 'details' ? '1 OF 2' : '2 OF 2'}
               </span>
-              <span style={{ color: secondsRemaining <= 10 ? '#F87171' : '#FBBF24', fontSize: '0.82rem', fontWeight: 800 }}>
-                Complete payment within {timerText}
-              </span>
-              {expiryMessage && <span role="status" style={{ color: '#F87171', fontSize: '0.8rem' }}>{expiryMessage}</span>}
               <h2 style={{ margin: 0, fontSize: '1.25rem', color: '#f8fafc', fontWeight: 800 }}>
                 {step === 'details' ? 'Passenger & Travel Details' : 'Secure Payment Checkout'}
               </h2>
@@ -204,6 +249,34 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
             <X size={20} />
           </button>
         </div>
+
+        {/* Hold countdown: visible on both steps */}
+        {(() => {
+          const total = Math.max(1, Number(hold?.ttlSeconds ?? 60));
+          const pct = Math.min(100, Math.max(0, (secondsRemaining / total) * 100));
+          const danger = secondsRemaining <= 10;
+          const color = danger ? '#F87171' : secondsRemaining <= 20 ? '#FBBF24' : '#10b981';
+          return (
+            <div role="timer" aria-live="off" data-testid="hold-timer" style={{
+              position: 'sticky', top: 0, zIndex: 5, padding: '12px 24px 10px',
+              background: danger ? 'rgba(127, 29, 29, 0.55)' : 'rgba(6, 78, 59, 0.45)',
+              borderBottom: `1px solid ${color}55`, backdropFilter: 'blur(6px)'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <div style={{ color: '#e2e8f0', fontSize: '0.85rem', fontWeight: 700 }}>
+                  ⏱ Your {quantity > 1 ? `${quantity} seats are` : 'seat is'} held — complete payment before the timer ends
+                </div>
+                <div style={{ color, fontWeight: 900, fontSize: '1.6rem', fontVariantNumeric: 'tabular-nums', lineHeight: 1 }}>
+                  {timerText}
+                </div>
+              </div>
+              <div style={{ height: 6, borderRadius: 4, background: 'rgba(255,255,255,0.12)', marginTop: 8, overflow: 'hidden' }}>
+                <div style={{ width: `${pct}%`, height: '100%', background: color, transition: 'width 0.25s linear' }} />
+              </div>
+              {expiryMessage && <div role="status" style={{ color: '#fca5a5', fontSize: '0.8rem', marginTop: 6 }}>{expiryMessage}</div>}
+            </div>
+          );
+        })()}
 
         {/* Modal Body */}
         <div style={{ padding: '24px 28px', flex: 1 }}>
@@ -229,171 +302,84 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                 </div>
               </div>
 
-              {/* Form Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 16 }}>
-                <div>
-                  <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 }}>
-                    Full Legal Name (as per Govt ID) *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    style={{
-                      width: '100%',
-                      background: 'rgba(15, 23, 42, 0.8)',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
-                      borderRadius: 10,
-                      padding: '10px 14px',
-                      color: '#f8fafc',
-                      fontSize: '0.9rem',
-                      outline: 'none'
-                    }}
-                  />
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 }}>
-                    Email Address (for E-Ticket) *
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    style={{
-                      width: '100%',
-                      background: 'rgba(15, 23, 42, 0.8)',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
-                      borderRadius: 10,
-                      padding: '10px 14px',
-                      color: '#f8fafc',
-                      fontSize: '0.9rem',
-                      outline: 'none'
-                    }}
-                  />
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 }}>
-                    Mobile Number (SMS Updates) *
-                  </label>
-                  <input
-                    type="tel"
-                    required
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    style={{
-                      width: '100%',
-                      background: 'rgba(15, 23, 42, 0.8)',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
-                      borderRadius: 10,
-                      padding: '10px 14px',
-                      color: '#f8fafc',
-                      fontSize: '0.9rem',
-                      outline: 'none'
-                    }}
-                  />
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                  <div>
-                    <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 }}>
-                      Age
-                    </label>
-                    <input
-                      type="number"
-                      value={age}
-                      onChange={(e) => setAge(e.target.value)}
-                      style={{
-                        width: '100%',
-                        background: 'rgba(15, 23, 42, 0.8)',
-                        border: '1px solid rgba(255, 255, 255, 0.15)',
-                        borderRadius: 10,
-                        padding: '10px 14px',
-                        color: '#f8fafc',
-                        fontSize: '0.9rem',
-                        outline: 'none'
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 }}>
-                      Gender
-                    </label>
-                    <select
-                      value={gender}
-                      onChange={(e) => setGender(e.target.value)}
-                      style={{
-                        width: '100%',
-                        background: 'rgba(15, 23, 42, 0.8)',
-                        border: '1px solid rgba(255, 255, 255, 0.15)',
-                        borderRadius: 10,
-                        padding: '10px 14px',
-                        color: '#f8fafc',
-                        fontSize: '0.9rem',
-                        outline: 'none'
-                      }}
-                    >
-                      <option value="Female">Female</option>
-                      <option value="Male">Male</option>
-                      <option value="Other">Other</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 }}>
-                    Seat / Berth Preference
-                  </label>
-                  <select
-                    value={seatPreference}
-                    onChange={(e) => setSeatPreference(e.target.value)}
-                    style={{
-                      width: '100%',
-                      background: 'rgba(15, 23, 42, 0.8)',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
-                      borderRadius: 10,
-                      padding: '10px 14px',
-                      color: '#f8fafc',
-                      fontSize: '0.9rem',
-                      outline: 'none'
-                    }}
-                  >
-                    <option value="Window Seat">Window Seat (Aviation)</option>
-                    <option value="Aisle Seat">Aisle Seat</option>
-                    <option value="Lower Berth">Lower Berth (IRCTC / Bus)</option>
-                    <option value="Upper Berth">Upper Berth</option>
-                    <option value="Ocean View Balcony">Ocean View (Hotel Room)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 }}>
-                    Govt ID Proof Type
-                  </label>
-                  <select
-                    value={idType}
-                    onChange={(e) => setIdType(e.target.value)}
-                    style={{
-                      width: '100%',
-                      background: 'rgba(15, 23, 42, 0.8)',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
-                      borderRadius: 10,
-                      padding: '10px 14px',
-                      color: '#f8fafc',
-                      fontSize: '0.9rem',
-                      outline: 'none'
-                    }}
-                  >
-                    <option value="Aadhaar Card">Aadhaar Card</option>
-                    <option value="Passport">Passport</option>
-                    <option value="Voter ID">Voter ID</option>
-                    <option value="Driving License">Driving License</option>
-                  </select>
-                </div>
-              </div>
+              {/* One details block per passenger */}
+              {pax.map((p, i) => {
+                const err = paxErrors[i];
+                const label = { display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 } as const;
+                const box = (bad?: string) => ({
+                  width: '100%', background: 'rgba(15, 23, 42, 0.8)',
+                  border: `1px solid ${bad ? '#f87171' : 'rgba(255, 255, 255, 0.15)'}`,
+                  borderRadius: 10, padding: '10px 14px', color: '#f8fafc', fontSize: '0.9rem', outline: 'none'
+                }) as const;
+                const showErr = (m: string) => m && <div role="alert" style={{ color: '#f87171', fontSize: '0.78rem', marginTop: 4 }}>{m}</div>;
+                return (
+                  <fieldset key={i} data-testid={`passenger-${i + 1}`} style={{ border: '1px solid rgba(255,255,255,0.08)', borderRadius: 14, padding: '14px 16px', margin: 0 }}>
+                    <legend style={{ color: '#38bdf8', fontWeight: 800, fontSize: '0.85rem', padding: '0 8px' }}>
+                      {item.resource_type === 'hotel' ? `Guest ${i + 1} of ${quantity}` : `Passenger ${i + 1} of ${quantity}`}{i === 0 ? ' · primary contact' : ''}
+                    </legend>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
+                      <div>
+                        <label style={label}>Full Legal Name (as per Govt ID) *</label>
+                        <input type="text" required value={p.name} onChange={e => updatePax(i, { name: e.target.value })} aria-invalid={!!err.name} style={box(err.name)} />
+                        {showErr(err.name)}
+                      </div>
+                      {i === 0 && (
+                        <>
+                          <div>
+                            <label style={label}>Email Address (for E-Ticket) *</label>
+                            <input type="email" required value={p.email} onChange={e => updatePax(i, { email: e.target.value })} aria-invalid={!!err.email} style={box(err.email)} />
+                            {showErr(err.email)}
+                          </div>
+                          <div>
+                            <label style={label}>Mobile Number (SMS Updates) *</label>
+                            <input type="tel" required value={p.phone} onChange={e => updatePax(i, { phone: e.target.value })} aria-invalid={!!err.phone} style={box(err.phone)} />
+                            {showErr(err.phone)}
+                          </div>
+                        </>
+                      )}
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                        <div>
+                          <label style={label}>Age</label>
+                          <input type="number" value={p.age} onChange={e => updatePax(i, { age: e.target.value })} aria-invalid={!!err.age} style={box(err.age)} />
+                          {showErr(err.age)}
+                        </div>
+                        <div>
+                          <label style={label}>Gender</label>
+                          <select value={p.gender} onChange={e => updatePax(i, { gender: e.target.value })} style={box()}>
+                            <option value="Female">Female</option>
+                            <option value="Male">Male</option>
+                            <option value="Other">Other</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <label style={label}>Seat / Berth Preference</label>
+                        <select value={p.seatPreference} onChange={e => updatePax(i, { seatPreference: e.target.value })} style={box()}>
+                          <option value="Window Seat">Window Seat (Aviation)</option>
+                          <option value="Aisle Seat">Aisle Seat</option>
+                          <option value="Lower Berth">Lower Berth (IRCTC / Bus)</option>
+                          <option value="Upper Berth">Upper Berth</option>
+                          <option value="Ocean View Balcony">Ocean View (Hotel Room)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label style={label}>Govt ID Proof Type</label>
+                        <select value={p.idType} onChange={e => updatePax(i, { idType: e.target.value })} style={box()}>
+                          <option value="Aadhaar Card">Aadhaar Card</option>
+                          <option value="Passport">Passport</option>
+                          <option value="Voter ID">Voter ID</option>
+                          <option value="Driving License">Driving License</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label style={label}>ID Number *</label>
+                        <input type="text" required value={p.idNumber} onChange={e => updatePax(i, { idNumber: e.target.value })} aria-invalid={!!err.idNumber} style={box(err.idNumber)} />
+                        {showErr(err.idNumber)}
+                      </div>
+                    </div>
+                  </fieldset>
+                );
+              })}
 
               {/* Price Summary */}
               <div style={{
@@ -404,7 +390,7 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                 marginTop: 8
               }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', color: '#94a3b8', marginBottom: 6 }}>
-                  <span>Base Ticket Fare</span>
+                  <span>{quantity > 1 ? `Base Fare (₹${unitPrice.toLocaleString('en-IN')} × ${quantity})` : 'Base Ticket Fare'}</span>
                   <span>₹{basePrice.toLocaleString('en-IN')}</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', color: '#94a3b8', marginBottom: 6 }}>
@@ -433,20 +419,22 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
               {/* Action Button */}
               <button
                 type="submit"
+                disabled={!detailsValid}
+                title={!detailsValid ? 'Fix the highlighted fields before continuing.' : undefined}
                 style={{
                   padding: '14px',
                   borderRadius: 12,
-                  background: 'linear-gradient(135deg, #0ea5e9, #2563eb)',
+                  background: !detailsValid ? '#334155' : 'linear-gradient(135deg, #0ea5e9, #2563eb)',
                   color: '#fff',
                   fontWeight: 800,
                   fontSize: '1rem',
                   border: 'none',
-                  cursor: 'pointer',
+                  cursor: !detailsValid ? 'not-allowed' : 'pointer',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
                   gap: 8,
-                  boxShadow: '0 4px 16px rgba(14, 165, 233, 0.35)'
+                  boxShadow: !detailsValid ? 'none' : '0 4px 16px rgba(14, 165, 233, 0.35)'
                 }}
               >
                 <span>Proceed to Payment</span>
@@ -563,10 +551,11 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                     value={upiId}
                     onChange={(e) => setUpiId(e.target.value)}
                     placeholder="username@okhdfcbank"
+                    aria-invalid={!!upiIdError}
                     style={{
                       width: '100%',
                       background: 'rgba(15, 23, 42, 0.8)',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
+                      border: `1px solid ${upiIdError ? '#f87171' : 'rgba(255, 255, 255, 0.15)'}`,
                       borderRadius: 10,
                       padding: '12px 14px',
                       color: '#f8fafc',
@@ -574,6 +563,7 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                       outline: 'none'
                     }}
                   />
+                  {upiIdError && <div role="alert" style={{ color: '#f87171', fontSize: '0.78rem', marginTop: 4 }}>{upiIdError}</div>}
                   <div style={{ color: '#94a3b8', fontSize: '0.75rem', marginTop: 6 }}>
                     A collect request will be sent to your UPI mobile application.
                   </div>
@@ -589,12 +579,14 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                     </label>
                     <input
                       type="text"
+                      inputMode="numeric"
                       value={cardNumber}
                       onChange={(e) => setCardNumber(e.target.value)}
+                      aria-invalid={!!cardNumberError}
                       style={{
                         width: '100%',
                         background: 'rgba(15, 23, 42, 0.8)',
-                        border: '1px solid rgba(255, 255, 255, 0.15)',
+                        border: `1px solid ${cardNumberError ? '#f87171' : 'rgba(255, 255, 255, 0.15)'}`,
                         borderRadius: 10,
                         padding: '10px 14px',
                         color: '#f8fafc',
@@ -602,6 +594,7 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                         outline: 'none'
                       }}
                     />
+                    {cardNumberError && <div role="alert" style={{ color: '#f87171', fontSize: '0.78rem', marginTop: 4 }}>{cardNumberError}</div>}
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                     <div>
@@ -610,12 +603,14 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                       </label>
                       <input
                         type="text"
+                        inputMode="numeric"
                         value={cardExpiry}
                         onChange={(e) => setCardExpiry(e.target.value)}
+                        aria-invalid={!!cardExpiryError}
                         style={{
                           width: '100%',
                           background: 'rgba(15, 23, 42, 0.8)',
-                          border: '1px solid rgba(255, 255, 255, 0.15)',
+                          border: `1px solid ${cardExpiryError ? '#f87171' : 'rgba(255, 255, 255, 0.15)'}`,
                           borderRadius: 10,
                           padding: '10px 14px',
                           color: '#f8fafc',
@@ -623,6 +618,7 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                           outline: 'none'
                         }}
                       />
+                      {cardExpiryError && <div role="alert" style={{ color: '#f87171', fontSize: '0.78rem', marginTop: 4 }}>{cardExpiryError}</div>}
                     </div>
                     <div>
                       <label style={{ display: 'block', color: '#cbd5e1', fontSize: '0.8rem', fontWeight: 700, marginBottom: 6 }}>
@@ -630,12 +626,14 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                       </label>
                       <input
                         type="password"
+                        inputMode="numeric"
                         value={cardCvv}
                         onChange={(e) => setCardCvv(e.target.value)}
+                        aria-invalid={!!cardCvvError}
                         style={{
                           width: '100%',
                           background: 'rgba(15, 23, 42, 0.8)',
-                          border: '1px solid rgba(255, 255, 255, 0.15)',
+                          border: `1px solid ${cardCvvError ? '#f87171' : 'rgba(255, 255, 255, 0.15)'}`,
                           borderRadius: 10,
                           padding: '10px 14px',
                           color: '#f8fafc',
@@ -643,6 +641,7 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                           outline: 'none'
                         }}
                       />
+                      {cardCvvError && <div role="alert" style={{ color: '#f87171', fontSize: '0.78rem', marginTop: 4 }}>{cardCvvError}</div>}
                     </div>
                   </div>
                 </div>
@@ -703,26 +702,27 @@ export const PassengerCheckoutModal: React.FC<PassengerCheckoutModalProps> = ({
                 <button
                   type="button"
                   onClick={handleFinalPayment}
-                  disabled={isProcessing || secondsRemaining <= 0}
+                  disabled={isProcessing || secondsRemaining <= 0 || !paymentMethodValid}
+                  title={!paymentMethodValid ? 'Fix the highlighted payment details before paying.' : undefined}
                   style={{
                     flex: 1,
                     padding: '14px',
                     borderRadius: 12,
-                    background: isProcessing ? '#334155' : 'linear-gradient(135deg, #10b981, #059669)',
+                    background: isProcessing || !paymentMethodValid ? '#334155' : 'linear-gradient(135deg, #10b981, #059669)',
                     color: '#fff',
                     fontWeight: 900,
                     fontSize: '1rem',
                     border: 'none',
-                    cursor: isProcessing ? 'not-allowed' : 'pointer',
+                    cursor: isProcessing || !paymentMethodValid ? 'not-allowed' : 'pointer',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
                     gap: 8,
-                    boxShadow: isProcessing ? 'none' : '0 6px 20px rgba(16, 185, 129, 0.4)'
+                    boxShadow: isProcessing || !paymentMethodValid ? 'none' : '0 6px 20px rgba(16, 185, 129, 0.4)'
                   }}
                 >
                   <Lock size={16} />
-                  {isProcessing ? 'Verifying with BookGuard Engine...' : `Pay ₹${totalAmount.toLocaleString('en-IN')} & Confirm Ticket`}
+                  {isProcessing ? 'Verifying with BookGuard Engine...' : `Pay ₹${totalAmount.toLocaleString('en-IN')} & Confirm ${quantity > 1 ? quantity + ' Tickets' : 'Ticket'}`}
                 </button>
               </div>
             </div>

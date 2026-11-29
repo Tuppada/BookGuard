@@ -142,16 +142,6 @@ async function persistProviderTransition(args: {
         })
       ]
     );
-    if (args.operation === 'RESERVE' && args.to === 'RESERVED') {
-      await tx.query(
-        `UPDATE booking_resource_locks SET status='CONFIRMED' WHERE transaction_id=$1 AND item_id=$2 AND status='ACTIVE'`,
-        [args.transactionId, args.itemId]
-      );
-      await tx.query(
-        `INSERT INTO booking_transaction_events (transaction_id, item_id, from_state, to_state, detail) VALUES ($1,$2,'CONFIRMED','CONFIRMED','{"event":"PROVIDER_RESERVATION_HOLDS_RESOURCE"}'::jsonb)`,
-        [args.transactionId, args.itemId]
-      );
-    }
     if (args.operation === 'CONFIRM' && args.to === 'CONFIRMED') {
       await tx.query(`UPDATE booking_transaction_items SET status='COMPLETED' WHERE id=$1`, [args.itemId]);
     }
@@ -242,6 +232,10 @@ export async function compensateSagaItem(transactionId: string, operation: SagaO
         `UPDATE booking_transaction_items SET status='RELEASED' WHERE id=$1 AND status IN ('RESERVED','COMPLETED')`,
         [operation.item.id]
       );
+      const lockStatus = await tx.query<{ status: string }>(
+        `SELECT status FROM booking_resource_locks WHERE transaction_id=$1 AND item_id=$2 FOR UPDATE`,
+        [transactionId, operation.item.id]
+      );
       await tx.query(
         `UPDATE booking_resource_locks SET status='RELEASED' WHERE transaction_id=$1 AND item_id=$2 AND status IN ('ACTIVE','CONFIRMED')`,
         [transactionId, operation.item.id]
@@ -251,8 +245,9 @@ export async function compensateSagaItem(transactionId: string, operation: SagaO
         [transactionId, operation.item.id, from, JSON.stringify({ event: 'COMPENSATION_SUCCEEDED', operation: 'CANCEL', provider: claim.provider, reference: result.reference })]
       );
       await tx.query(
-        `INSERT INTO booking_transaction_events (transaction_id, item_id, from_state, to_state, detail) VALUES ($1,$2,'ACTIVE','RELEASED','{"event":"RESOURCE_LOCK_RELEASED"}'::jsonb)`,
-        [transactionId, operation.item.id]
+        `INSERT INTO booking_transaction_events (transaction_id, item_id, from_state, to_state, detail)
+         VALUES ($1,$2,$3,'RELEASED','{"event":"RESOURCE_LOCK_RELEASED"}'::jsonb)`,
+        [transactionId, operation.item.id, lockStatus.rows[0]?.status ?? 'ACTIVE']
       );
     });
     return { itemId: operation.item.id, provider: claim.provider, status: 'CANCELLED', reference: result.reference };
@@ -422,34 +417,8 @@ export async function executeBookingSaga(
     return buildResult(created.id, [], [], { phase: 'RESOURCE_RESERVATION', message });
   }
 
-  // Payment authorization (outside SQL transaction)
   let paymentResult: PaymentResult | undefined;
-  if (dependencies.paymentService) {
-    paymentResult = await dependencies.paymentService.authorize({
-      transactionId: created.id,
-      amount: reservation.amount,
-      currency: reservation.currency,
-      paymentMethod: dependencies.paymentMethod
-    });
-    if (!paymentResult.ok) {
-      await withTransaction(async tx => {
-        await tx.query(
-          'INSERT INTO booking_transaction_events (transaction_id, to_state, detail) VALUES ($1, $2, $3::jsonb)',
-          [created.id, 'FAILED', JSON.stringify({ event: 'PAYMENT_AUTHORIZATION_FAILED', error: paymentResult?.error })]
-        );
-      });
-      await transitionBookingTransaction(created.id, 'ROLLING_BACK', { event: 'PAYMENT_AUTHORIZATION_FAILED', error: paymentResult.error });
-      await finalizeSaga(created.id, 'ROLLED_BACK', { event: 'PAYMENT_AUTHORIZATION_FAILED', error: paymentResult.error });
-      return buildResult(created.id, [], [], { phase: 'PAYMENT_AUTHORIZATION', message: paymentResult.error ?? 'Payment authorization failed' }, paymentResult);
-    }
-    await withTransaction(async tx => {
-      await tx.query(
-        'INSERT INTO booking_transaction_events (transaction_id, to_state, detail) VALUES ($1, $2, $3::jsonb)',
-        [created.id, 'PAYMENT', JSON.stringify({ event: 'PAYMENT_AUTHORIZED', paymentId: paymentResult?.paymentId, amount: reservation.amount, currency: reservation.currency })]
-      );
-    });
-  }
-
+  let paymentAuthorized = false;
   const providerOperationResults: SagaProviderOperationResult[] = [];
   const compensationResults: SagaCompensationResult[] = [];
   const successful: SagaOperation[] = [];
@@ -525,25 +494,30 @@ export async function executeBookingSaga(
 
     await transitionBookingTransaction(created.id, 'PROCESSING', { event: 'ALL_PROVIDERS_RESERVED', providerCount: successful.length });
 
-    // Capture payment before final provider confirmations if payment was authorized
-    if (dependencies.paymentService && paymentResult?.ok) {
-      const captureResult = await dependencies.paymentService.capture(created.id);
-      if (!captureResult.ok) {
-        failurePhase = 'PAYMENT_CAPTURE';
-        failure = { phase: 'PAYMENT_CAPTURE', message: captureResult.error ?? 'Payment capture failed' };
+    // Authorization occurs only after every forward reservation succeeds.
+    if (dependencies.paymentService) {
+      paymentResult = await dependencies.paymentService.authorize({
+        transactionId: created.id,
+        amount: reservation.amount,
+        currency: reservation.currency,
+        paymentMethod: dependencies.paymentMethod
+      });
+      if (!paymentResult.ok) {
+        failurePhase = 'PAYMENT_AUTHORIZATION';
+        failure = { phase: 'PAYMENT_AUTHORIZATION', message: paymentResult.error ?? 'Payment authorization failed' };
         await withTransaction(async tx => {
           await tx.query(
             'INSERT INTO booking_transaction_events (transaction_id, to_state, detail) VALUES ($1, $2, $3::jsonb)',
-            [created.id, 'FAILED', JSON.stringify({ event: 'PAYMENT_CAPTURE_FAILED', error: captureResult.error })]
+            [created.id, 'FAILED', JSON.stringify({ event: 'PAYMENT_AUTHORIZATION_FAILED', error: paymentResult?.error })]
           );
         });
-        throw new Error(captureResult.error ?? 'Payment capture failed');
+        throw new Error(paymentResult.error ?? 'Payment authorization failed');
       }
-      paymentResult = captureResult;
+      paymentAuthorized = true;
       await withTransaction(async tx => {
         await tx.query(
           'INSERT INTO booking_transaction_events (transaction_id, to_state, detail) VALUES ($1, $2, $3::jsonb)',
-          [created.id, 'PAYMENT', JSON.stringify({ event: 'PAYMENT_CAPTURED', paymentId: captureResult.paymentId })]
+          [created.id, 'PAYMENT', JSON.stringify({ event: 'PAYMENT_AUTHORIZED', paymentId: paymentResult?.paymentId, amount: reservation.amount, currency: reservation.currency })]
         );
       });
     }
@@ -602,6 +576,30 @@ export async function executeBookingSaga(
       }
     }
 
+    // Capture occurs only after all provider confirmations succeed.
+    if (dependencies.paymentService && paymentResult?.ok) {
+      const captureResult = await dependencies.paymentService.capture(created.id);
+      if (!captureResult.ok) {
+        failurePhase = 'PAYMENT_CAPTURE';
+        failure = { phase: 'PAYMENT_CAPTURE', message: captureResult.error ?? 'Payment capture failed' };
+        await withTransaction(async tx => {
+          await tx.query(
+            'INSERT INTO booking_transaction_events (transaction_id, to_state, detail) VALUES ($1, $2, $3::jsonb)',
+            [created.id, 'FAILED', JSON.stringify({ event: 'PAYMENT_CAPTURE_FAILED', error: captureResult.error })]
+          );
+        });
+        paymentResult = captureResult;
+        throw new Error(captureResult.error ?? 'Payment capture failed');
+      }
+      paymentResult = captureResult;
+      await withTransaction(async tx => {
+        await tx.query(
+          'INSERT INTO booking_transaction_events (transaction_id, to_state, detail) VALUES ($1, $2, $3::jsonb)',
+          [created.id, 'PAYMENT', JSON.stringify({ event: 'PAYMENT_CAPTURED', paymentId: captureResult.paymentId })]
+        );
+      });
+    }
+
     await finalizeSaga(created.id, 'COMPLETED', { event: 'SAGA_COMPLETED', providerCount: successful.length });
     return buildResult(created.id, providerOperationResults, compensationResults, undefined, paymentResult);
   } catch (error) {
@@ -624,9 +622,9 @@ export async function executeBookingSaga(
       compensationResults.push(result);
     }
 
-    // Refund / void payment outside SQL transaction if authorized/captured
+    // Refund / void payment outside SQL transaction whenever payment was authorized (including after capture failure)
     let paymentRefundFailed = false;
-    if (dependencies.paymentService && paymentResult && paymentResult.status !== 'FAILED') {
+    if (dependencies.paymentService && paymentAuthorized) {
       const refundRes = await dependencies.paymentService.refund(created.id);
       if (refundRes.ok) {
         paymentResult = refundRes;
@@ -783,7 +781,15 @@ export async function cancelCompletedBookingTransaction(
     await withTransaction(async tx => {
       await tx.query(
         'INSERT INTO booking_transaction_events (transaction_id, to_state, detail) VALUES ($1, $2, $3::jsonb)',
-        [transactionId, 'PAYMENT', JSON.stringify({ event: refundRes.ok ? 'PAYMENT_REFUNDED' : 'PAYMENT_REFUND_FAILED', status: refundRes.status })]
+        [
+          transactionId,
+          refundRes.ok ? 'PAYMENT' : 'FAILED',
+          JSON.stringify({
+            event: refundRes.ok ? 'PAYMENT_REFUNDED' : 'PAYMENT_REFUND_FAILED',
+            status: refundRes.status,
+            ...(refundRes.error ? { error: refundRes.error } : {})
+          })
+        ]
       );
     });
   }
@@ -978,18 +984,25 @@ export async function getTransactionDetails(transactionId: string) {
 export interface TransactionListOptions {
   limit?: number;
   offset?: number;
+  customerId?: string;
 }
 
 /**
  * Read-only, paginated transaction summaries for the operations dashboard.
- * Deliberately omits customer identifiers and item/provider details; callers
- * load full details through getTransactionDetails.
+ * When `customerId` is provided, results are strictly scoped to that customer.
  */
 export async function listTransactions(options: TransactionListOptions = {}) {
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 20), 1), 100);
   const offset = Math.max(Math.trunc(options.offset ?? 0), 0);
+  const scopedCustomer = options.customerId?.trim() || null;
 
-  const totalRes = await query<{ total: number }>('SELECT count(*)::int AS total FROM booking_transactions');
+  const totalRes = scopedCustomer
+    ? await query<{ total: number }>(
+        'SELECT count(*)::int AS total FROM booking_transactions WHERE customer_id = $1',
+        [scopedCustomer]
+      )
+    : await query<{ total: number }>('SELECT count(*)::int AS total FROM booking_transactions');
+
   const rows = await query<{
     id: string;
     status: TransactionState;
@@ -1015,9 +1028,10 @@ export async function listTransactions(options: TransactionListOptions = {}) {
          SELECT recommendation, severity FROM booking_transaction_recovery_advisories
           WHERE transaction_id = t.id ORDER BY generated_at DESC LIMIT 1
        ) a ON true
+      ${scopedCustomer ? 'WHERE t.customer_id = $3' : ''}
       ORDER BY t.created_at DESC, t.id DESC
       LIMIT $1 OFFSET $2`,
-    [limit, offset]
+    scopedCustomer ? [limit, offset, scopedCustomer] : [limit, offset]
   );
 
   return {

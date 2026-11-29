@@ -44,7 +44,10 @@ export function missingFields(trip: TripState): PlanField[] {
   const missing = REQUIRED.filter(f => {
     if (f === 'destination') return !trip.destination;
     if (f === 'origin') return !trip.origin;
-    return trip[f] == null;
+    if (f === 'startDate') return trip.startDate == null;
+    if (f === 'durationDays') return trip.durationDays == null;
+    if (f === 'travellers') return trip.travellers == null;
+    return false;
   });
   // Budget is optional: asked once alongside other questions, then defaulted to mid-range.
   if (!trip.budget && !trip.askedFor.includes('budget')) missing.push('budget');

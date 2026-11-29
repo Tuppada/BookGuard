@@ -11,12 +11,17 @@ import type { FastifyInstance } from 'fastify';
 import { config } from '../config.js';
 import { initDb, query } from '../db/client.js';
 import { buildApp } from '../server.js';
+import { issueToken } from '../auth/session.js';
 
 let app: FastifyInstance;
+let operatorToken: string;
+let prevFaultInjection: string | undefined;
 
 before(async () => {
+  prevFaultInjection = process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = 'true';
   config.databaseUrl = '';
-  await initDb();
+  await initDb({ seedPgliteDatasets: false });
 
   await query(`CREATE TABLE dataset_customers (customer_id VARCHAR(32) PRIMARY KEY)`);
   await query(`INSERT INTO dataset_customers VALUES ('ops-customer')`);
@@ -36,8 +41,11 @@ before(async () => {
 
   await query(`CREATE TABLE dataset_activities (activity_id VARCHAR(32) PRIMARY KEY, provider VARCHAR(128), currency VARCHAR(8))`);
   await query(`CREATE TABLE dataset_activity_inventory (activity_inventory_id VARCHAR(32) PRIMARY KEY, activity_id VARCHAR(32), available_slots INT, price_per_person NUMERIC(12,2))`);
+  await query(`CREATE TABLE dataset_providers (provider_id VARCHAR(32) PRIMARY KEY, provider_name VARCHAR(255), provider_type VARCHAR(32), reliability_score NUMERIC(4,3), response_time_ms INT, supports_rollback BOOLEAN, supports_idempotency BOOLEAN, status VARCHAR(24))`);
+  await query(`CREATE TABLE dataset_event_logs (event_id VARCHAR(32) PRIMARY KEY, provider_id VARCHAR(32), event_type VARCHAR(64), status VARCHAR(24))`);
 
   app = await buildApp();
+  operatorToken = issueToken('ops-dashboard-operator', 'operator');
 });
 
 beforeEach(async () => {
@@ -47,10 +55,20 @@ beforeEach(async () => {
 
 after(async () => {
   await app?.close();
+  if (prevFaultInjection === undefined) delete process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  else process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = prevFaultInjection;
 });
 
 async function api(method: 'GET' | 'POST', url: string, payload?: unknown, headers: Record<string, string> = {}) {
-  const res = await app.inject({ method, url, payload: payload as any, headers });
+  const res = await app.inject({
+    method,
+    url,
+    payload: payload as any,
+    headers: {
+      Authorization: `Bearer ${operatorToken}`,
+      ...headers
+    }
+  });
   return { status: res.statusCode, body: res.json() as any };
 }
 
@@ -150,7 +168,7 @@ describe('Phase 7 Operations Dashboard API', () => {
     const { res } = await runScenario('PROVIDER_FAILURE_ROLLBACK');
     const details = await api('GET', `/api/transactions/${res.body.transactionId}`);
     const paymentEvents = details.body.events.map((e: any) => e.detail?.event).filter((e: string) => e?.startsWith('PAYMENT_'));
-    assert.deepEqual(paymentEvents, ['PAYMENT_AUTHORIZED', 'PAYMENT_REFUNDED']);
+    assert.deepEqual(paymentEvents, []);
   });
 
   test('8. list returns newest-first summaries without customer identifiers', async () => {

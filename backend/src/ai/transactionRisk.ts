@@ -161,14 +161,7 @@ async function resolveResourceReadOnly(item: RequestedItem): Promise<ResolvedRes
     }
 
     if (!row) {
-      // Fallback: use generic label if resource not found in seeded dataset (e.g. test resources)
-      return {
-        providerName: `${item.type.charAt(0).toUpperCase() + item.type.slice(1)} provider`,
-        capacity: 10,
-        availableCapacity: 10,
-        unitPrice: 100,
-        currency: 'INR'
-      };
+      return null;
     }
 
     // Check active reservation locks (read-only count)
@@ -240,14 +233,6 @@ async function fetchProviderTelemetry(
     );
 
     let row = pRes.rows[0];
-    if (!row) {
-      // Secondary fallback: match any provider of this category
-      const fallbackRes = await query<any>(
-        'SELECT provider_id, reliability_score, response_time_ms, supports_rollback, supports_idempotency, status FROM dataset_providers WHERE provider_type = $1 ORDER BY provider_id ASC LIMIT 1',
-        [resourceType]
-      );
-      row = fallbackRes.rows[0];
-    }
 
     if (row) {
       telemetry.providerId = row.provider_id;
@@ -313,13 +298,8 @@ export async function assessTransactionRisk(
   const providersByName = new Map<string, { type: ResourceType; items: RequestedItem[]; resource: ResolvedResource }>();
 
   for (const item of input.items) {
-    const resource = (await resolveResourceReadOnly(item)) || {
-      providerName: `${item.type} provider`,
-      capacity: 10,
-      availableCapacity: 10,
-      unitPrice: 100,
-      currency: 'INR'
-    };
+    const resource = await resolveResourceReadOnly(item);
+    if (!resource) continue;
     resolvedItems.push({ item, resource });
 
     const key = resource.providerName;

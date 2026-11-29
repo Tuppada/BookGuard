@@ -44,9 +44,10 @@ export const RealTimeSearchHero: React.FC<RealTimeSearchHeroProps> = ({
   activeCategory,
   onCategoryChange
 }) => {
+  const todayIso = new Date().toISOString().slice(0, 10);
   const [origin, setOrigin] = useState('BLR');
   const [destination, setDestination] = useState('GOI');
-  const [travelDate, setTravelDate] = useState('2026-09-25');
+  const [travelDate, setTravelDate] = useState(todayIso);
   const [passengers, setPassengers] = useState(1);
   const [travelClass, setTravelClass] = useState('Economy / Standard');
 
@@ -314,6 +315,7 @@ export const RealTimeSearchHero: React.FC<RealTimeSearchHeroProps> = ({
           <input
             type="date"
             value={travelDate}
+            min={todayIso}
             onChange={(e) => setTravelDate(e.target.value)}
             style={{
               width: '100%',

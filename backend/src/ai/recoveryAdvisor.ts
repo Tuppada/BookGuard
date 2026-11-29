@@ -47,7 +47,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { query } from '../db/client.js';
+import { query, withTransaction } from '../db/client.js';
 import type { ResourceType } from '../transactions/types.js';
 
 export type RecoveryRecommendation =
@@ -149,13 +149,6 @@ async function fetchProviderTelemetry(
     );
 
     let row = pRes.rows[0];
-    if (!row) {
-      const fallbackRes = await query<any>(
-        'SELECT provider_id, reliability_score, supports_rollback, supports_idempotency, status FROM dataset_providers WHERE provider_type = $1 ORDER BY provider_id ASC LIMIT 1',
-        [resourceType]
-      );
-      row = fallbackRes.rows[0];
-    }
 
     if (row) {
       telemetry.providerId = row.provider_id;
@@ -212,7 +205,7 @@ async function findAlternativeProvider(resourceType: ResourceType, excludeProvid
     );
     return res.rows[0]?.provider_name || null;
   } catch {
-    return 'Alternative ' + resourceType + ' provider';
+    return null;
   }
 }
 
@@ -261,6 +254,11 @@ export async function generateRecoveryAdvisory(
     'SELECT item_id, resource_type, resource_id, quantity, status FROM booking_resource_locks WHERE transaction_id = $1',
     [transactionId]
   );
+
+  // Normal completed transactions never receive recovery advisories.
+  if (txStatus !== 'ROLLBACK_FAILED' && txStatus !== 'ROLLED_BACK') {
+    return null;
+  }
 
   // 4. Fetch transaction items
   const itemsRes = await query<{
@@ -340,6 +338,8 @@ export async function generateRecoveryAdvisory(
   let hasRepeatedFailures = false;
   let isTransientError = false;
   let isAmbiguousError = false;
+  let hasSuspendedProvider = false;
+  let hasNonIdempotentProvider = false;
   let alternativeProviderFound: string | null = null;
 
   for (const item of affectedItems) {
@@ -366,6 +366,27 @@ export async function generateRecoveryAdvisory(
         severity: 'MEDIUM',
         explanation: `Provider "${item.provider}" is currently in maintenance status. Alternative provider "${alt || 'available'}" can satisfy request.`,
         evidenceIds: [`prov_${item.provider}_maintenance`, alt ? `alt_prov_${alt}` : 'alt_catalog']
+      });
+    }
+
+    if (telemetry.status && telemetry.status !== 'active') {
+      hasSuspendedProvider = true;
+      if (telemetry.status !== 'maintenance') {
+        reasons.push({
+          code: 'PROVIDER_INACTIVE',
+          severity: 'HIGH',
+          explanation: `Provider "${item.provider}" has non-active status "${telemetry.status}"; automatic retry is unsafe.`,
+          evidenceIds: [`prov_${item.provider}_status_${telemetry.status}`]
+        });
+      }
+    }
+    if (telemetry.supportsIdempotency === false) {
+      hasNonIdempotentProvider = true;
+      reasons.push({
+        code: 'UNSUPPORTED_IDEMPOTENCY',
+        severity: 'MEDIUM',
+        explanation: `Provider "${item.provider}" does not support idempotent retries; automatic retry could cause duplicate bookings.`,
+        evidenceIds: [`prov_${item.provider}_no_idempotency`]
       });
     }
 
@@ -433,10 +454,12 @@ export async function generateRecoveryAdvisory(
   if (compensationFailed || hasConfirmedLock || hasUnsupportedRollback || paymentDiscrepancy || txStatus === 'ROLLBACK_FAILED') {
     recommendation = 'MANUAL_OPERATOR_REVIEW';
     severity = 'HIGH';
-    confidence = 94;
-
-    if (compensationFailed) confidence = Math.min(98, confidence + 3);
-    if (hasConfirmedLock) confidence = Math.min(98, confidence + 2);
+    confidence = 70;
+    if (compensationFailed) confidence += 25;
+    if (hasConfirmedLock) confidence += 20;
+    if (hasUnsupportedRollback) confidence += 15;
+    if (isAmbiguousError) confidence -= 10;
+    confidence = Math.max(50, Math.min(98, confidence));
 
     suggestedActions.push(
       'Escalate incident to Operations Officer for supplier verification',
@@ -448,7 +471,9 @@ export async function generateRecoveryAdvisory(
     // 2. ALTERNATIVE PROVIDER TRIGGERS
     recommendation = 'ALTERNATIVE_PROVIDER';
     severity = 'MEDIUM';
-    confidence = 88;
+    confidence = 70;
+    if (alternativeProviderFound) confidence += 18;
+    confidence = Math.max(50, Math.min(98, confidence));
 
     suggestedActions.push(
       alternativeProviderFound
@@ -457,7 +482,17 @@ export async function generateRecoveryAdvisory(
       'Prepare substitute itinerary segment with active supplier',
       'Do not retry original supplier while maintenance or repeated failure is active'
     );
-  } else if (isTransientError && !isAmbiguousError && !hasUnsupportedRollback) {
+  } else if (
+    isTransientError
+    && !isAmbiguousError
+    && !hasUnsupportedRollback
+    && !hasConfirmedLock
+    && !compensationFailed
+    && !hasMaintenance
+    && !hasRepeatedFailures
+    && !hasSuspendedProvider
+    && !hasNonIdempotentProvider
+  ) {
     // 3. AUTOMATIC RETRY TRIGGERS
     recommendation = 'AUTOMATIC_RETRY';
     severity = 'LOW';
@@ -476,17 +511,19 @@ export async function generateRecoveryAdvisory(
       'Retain provisional locks during the retry grace window'
     );
   } else {
-    // 4. CONSERVATIVE FALLBACK (Ambiguous / Unknown error)
+    // 4. CONSERVATIVE FALLBACK (Ambiguous / Unknown error or unsafe retry preconditions)
     recommendation = 'MANUAL_OPERATOR_REVIEW';
-    severity = 'MEDIUM';
-    confidence = 75;
+    severity = hasSuspendedProvider ? 'HIGH' : 'MEDIUM';
+    confidence = hasSuspendedProvider || hasNonIdempotentProvider ? 85 : 75;
 
-    reasons.push({
-      code: 'AMBIGUOUS_ERROR_CONDITION',
-      severity: 'MEDIUM',
-      explanation: 'Failure evidence is ambiguous or non-transient; conservative operator review recommended.',
-      evidenceIds: ['err_ambiguous_fallback']
-    });
+    if (!hasSuspendedProvider && !hasNonIdempotentProvider) {
+      reasons.push({
+        code: 'AMBIGUOUS_ERROR_CONDITION',
+        severity: 'MEDIUM',
+        explanation: 'Failure evidence is ambiguous or non-transient; conservative operator review recommended.',
+        evidenceIds: ['err_ambiguous_fallback']
+      });
+    }
 
     suggestedActions.push(
       'Inspect detailed supplier payload in audit logs',
@@ -514,23 +551,25 @@ export async function persistRecoveryAdvisory(
   advisory: RecoveryAdvisory
 ): Promise<string> {
   const id = `rec_${randomUUID()}`;
-  await query('DELETE FROM booking_transaction_recovery_advisories WHERE transaction_id = $1', [transactionId]);
-  await query(
-    `INSERT INTO booking_transaction_recovery_advisories
-     (id, transaction_id, recommendation, severity, confidence, reasons, suggested_actions, affected_items, generated_at)
-     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9)`,
-    [
-      id,
-      transactionId,
-      advisory.recommendation,
-      advisory.severity,
-      advisory.confidence,
-      JSON.stringify(advisory.reasons),
-      JSON.stringify(advisory.suggestedActions),
-      JSON.stringify(advisory.affectedItems),
-      advisory.generatedAt
-    ]
-  );
+  await withTransaction(async tx => {
+    await tx.query('DELETE FROM booking_transaction_recovery_advisories WHERE transaction_id = $1', [transactionId]);
+    await tx.query(
+      `INSERT INTO booking_transaction_recovery_advisories
+       (id, transaction_id, recommendation, severity, confidence, reasons, suggested_actions, affected_items, generated_at)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9)`,
+      [
+        id,
+        transactionId,
+        advisory.recommendation,
+        advisory.severity,
+        advisory.confidence,
+        JSON.stringify(advisory.reasons),
+        JSON.stringify(advisory.suggestedActions),
+        JSON.stringify(advisory.affectedItems),
+        advisory.generatedAt
+      ]
+    );
+  });
   return id;
 }
 

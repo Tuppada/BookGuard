@@ -11,6 +11,9 @@
  * booking gateway, so the assistant cannot hallucinate prices or confirmations.
  */
 import crypto from 'crypto';
+import { beginAgentRun, finishAgentRun, isAgentStopped } from '../agentControl.js';
+import { appendAgentTrace } from '../agentTrace.js';
+import { getInternationalOptionById, isSerpConfigured, resolveInternationalHub, searchInternationalReferenceOptions } from '../providers/serpapi.js';
 import { DESTINATIONS, ORIGIN_CITIES } from './demoData.js';
 import {
   destinationById,
@@ -28,6 +31,7 @@ import {
   MAX_DURATION_DAYS,
   MAX_TRAVELLERS,
   addDaysIso,
+  nightsFor,
   budgetTier,
   buildItinerary,
   computeEstimate,
@@ -183,19 +187,33 @@ function normaliseIntent(i: TravelIntent): TravelIntent {
 
 export async function handleChatMessage(sessionId: string | null | undefined, raw: unknown): Promise<ChatTurnResult> {
   const session = getOrCreateSession(sessionId);
+  const runId = `chat_${session.id}_${Date.now()}`;
+  if (isAgentStopped() || !beginAgentRun(runId)) {
+    appendAgentTrace(session.id, 'warning', 'agent_stopped', { message: 'Run rejected by kill switch' });
+    return finish(session, new Turn('Agent execution is stopped. Resume BookGuard before starting another action.'), null, currentAiMode(), null);
+  }
+  appendAgentTrace(session.id, 'info', 'message_received', { messageLength: typeof raw === 'string' ? raw.length : 0 });
   const message = typeof raw === 'string' ? raw.trim() : '';
 
-  if (!message) {
-    return finish(session, new Turn('Please type a message, for example "Plan a 3-day trip to Goa for 2 people".'), null, currentAiMode(), null);
-  }
-  if (message.length > MAX_MESSAGE_LENGTH) {
-    return finish(session, new Turn(`That message is a bit long. Please keep it under ${MAX_MESSAGE_LENGTH} characters.`), null, currentAiMode(), null);
-  }
+  try {
+    if (!message) {
+      appendAgentTrace(session.id, 'warning', 'invalid_input', { reason: 'empty_message' });
+      return finish(session, new Turn('Please type a message, for example "Plan a 3-day trip to Goa for 2 people".'), null, currentAiMode(), null);
+    }
+    if (message.length > MAX_MESSAGE_LENGTH) {
+      appendAgentTrace(session.id, 'warning', 'invalid_input', { reason: 'message_too_long' });
+      return finish(session, new Turn(`That message is a bit long. Please keep it under ${MAX_MESSAGE_LENGTH} characters.`), null, currentAiMode(), null);
+    }
 
-  session.history.push({ role: 'user', text: message, at: new Date().toISOString() });
-  const { intent, aiMode, notice } = await understand(message, session);
-  const turn = await applyIntent(session, intent);
-  return finish(session, turn, intent, aiMode, notice);
+    session.history.push({ role: 'user', text: message, at: new Date().toISOString() });
+    const { intent, aiMode, notice } = await understand(message, session);
+    appendAgentTrace(session.id, 'decision', 'intent_extracted', { intent: intent.intent, destination: intent.destination, origin: intent.origin });
+    const turn = await applyIntent(session, intent, message);
+    appendAgentTrace(session.id, 'tool', 'trip_state_updated', { status: session.trip.status, missing: requiredMissing(session.trip) });
+    return finish(session, turn, intent, aiMode, notice);
+  } finally {
+    finishAgentRun(runId);
+  }
 }
 
 export type UiAction = 'select' | 'book' | 'remove' | 'change' | 'cheaper' | 'add' | 'show';
@@ -206,6 +224,12 @@ export async function handleUiAction(
   body: { action: UiAction; target: PlanTarget; itemId?: string | null; mode?: TransportMode | null }
 ): Promise<ChatTurnResult> {
   const session = getOrCreateSession(sessionId);
+  const runId = `chat_action_${session.id}_${Date.now()}`;
+  if (isAgentStopped() || !beginAgentRun(runId)) {
+    appendAgentTrace(session.id, 'warning', 'agent_stopped', { action: body.action, target: body.target });
+    return finish(session, new Turn('Agent execution is stopped. Resume before continuing.'), null, currentAiMode(), null);
+  }
+  appendAgentTrace(session.id, 'tool', 'ui_action', { action: body.action, target: body.target, itemId: body.itemId ?? null });
   if (body.target === 'priority') {
     if (body.action === 'change' || (!body.mode && !body.itemId)) {
       session.trip.bookingPriority = null;
@@ -250,6 +274,64 @@ export async function handleUiAction(
     turn.say('Here are the recommended places to visit and activities. Click **Add to package** or **Remove from package** to customize your sightseeing itinerary.');
     turn.show.add('places');
     return finish(session, turn, null, 'demo', null);
+  }
+
+  // Handle Add-to-package / Demo Book on live international SerpApi cards (strictly demo holds, never real payment).
+  if (body.itemId?.startsWith('intl-ref-')) {
+    const meta = getInternationalOptionById(body.itemId);
+    if (meta) {
+      const trip = session.trip;
+      trip.destination = { id: `intl-${meta.destinationCode.toLowerCase()}`, name: meta.destinationName, code: meta.destinationCode };
+      if (!trip.origin && meta.originCode) {
+        const knownOrigin = ORIGIN_CITIES.find(c => c.code === meta.originCode);
+        trip.origin = { code: meta.originCode, name: knownOrigin?.name ?? meta.originCode };
+      }
+      if (!trip.startDate) trip.startDate = meta.startDate;
+      if (!trip.durationDays) {
+        const nights = Math.max(1, Math.round((Date.parse(meta.endDate) - Date.parse(meta.startDate)) / 86400000));
+        trip.durationDays = nights + 1;
+      }
+      if (!trip.travellers) trip.travellers = 2;
+      trip.status = 'PLANNED';
+
+      const turn = new Turn();
+      if (meta.kind === 'hotel') {
+        const hotel = meta.option as HotelOption;
+        trip.hotel = hotel;
+        trip.removed.hotel = false;
+        if (body.action === 'book') {
+          try {
+            const record = await submitBookingRequest(buildHotelRequest(trip, hotel, session.id));
+            recordBooking(trip, record);
+            turn.bookingRequest = record;
+            turn.show.add('booking_request');
+            turn.say(describeBooking(record));
+          } catch (err) {
+            turn.say(`Could not create demo hold for ${hotel.name}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        } else {
+          turn.say(`Added ${hotel.name} (${formatInr(hotel.pricePerNight)}/night) to your demo package for ${meta.destinationName}.`);
+        }
+      } else {
+        const transport = meta.option as TransportOption;
+        trip.transport = transport;
+        trip.removed.transport = false;
+        if (body.action === 'book') {
+          try {
+            const record = await submitBookingRequest(buildTransportRequest(trip, transport, session.id));
+            recordBooking(trip, record);
+            turn.bookingRequest = record;
+            turn.show.add('booking_request');
+            turn.say(describeBooking(record));
+          } catch (err) {
+            turn.say(`Could not create demo hold for ${transport.operator}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        } else {
+          turn.say(`Added ${transport.operator} (${transport.code}, ${formatInr(transport.pricePerPerson)}/person) to your demo package.`);
+        }
+      }
+      return finish(session, turn, null, currentAiMode(), null);
+    }
   }
   const intent = blankIntent();
   intent.target = body.target;
@@ -418,7 +500,7 @@ const TIER_LABEL = { budget: 'budget', medium: 'mid-range', luxury: 'luxury' } a
 
 const SUPPORTED_DESTINATIONS = DESTINATIONS.map(d => d.name.replace(/ \(.*\)$/, '')).join(', ').replace(/, ([^,]*)$/, ' and $1');
 
-async function applyIntent(session: Session, intent: TravelIntent): Promise<Turn> {
+async function applyIntent(session: Session, intent: TravelIntent, rawMessage = ''): Promise<Turn> {
   const turn = new Turn();
   const trip = session.trip;
 
@@ -428,9 +510,57 @@ async function applyIntent(session: Session, intent: TravelIntent): Promise<Turn
     return turn;
   }
 
+  // Guard against generic international booking requests (e.g. "book an international flight") even without a named destination.
+  if (
+    /\binternational\b/i.test(rawMessage) &&
+    !resolveDestination(intent.destination) &&
+    (intent.intent === 'book' || intent.intent === 'plan_trip' || intent.intent === 'show_options' || intent.intent === 'modify_trip')
+  ) {
+    if (intent.reply) {
+      turn.say(intent.reply);
+      if (!/cannot|can't|unable|doesn't|does not|not currently|unsupported|domestic/i.test(intent.reply)) {
+        turn.say(`Note: BookGuard cannot currently execute international bookings or check live availability outside ${SUPPORTED_DESTINATIONS}.`);
+      }
+      return turn;
+    }
+    const bookingKind = intent.target === 'hotel' ? 'hotel' : intent.transportMode ?? 'travel';
+    turn.say(
+      intent.intent === 'book'
+        ? `BookGuard cannot currently execute international ${bookingKind} bookings or check live international availability (supported booking destinations: ${SUPPORTED_DESTINATIONS}). I can still help with general itinerary ideas and planning guidance — which country or city are you considering?`
+        : `BookGuard cannot currently execute bookings or check live inventory for international destinations (supported booking destinations: ${SUPPORTED_DESTINATIONS}). I can still help you outline a general itinerary and planning guidance (always verify visa and entry rules with official sources for your nationality) — which destination and trip length are you thinking about?`
+    );
+    return turn;
+  }
+
+  if ((intent.intent === 'general_question' || intent.intent === 'greeting') && intent.reply) {
+    turn.say(intent.reply);
+    return turn;
+  }
+
+  // If the user is continuing a general/international conversation (no supported BookGuard destination active
+  // and no supported destination requested) and the LLM provided a direct conversational reply, return it
+  // instead of falling back into the domestic booking questionnaire.
+  if (intent.reply && !trip.destination && !resolveDestination(intent.destination) && intent.intent !== 'book') {
+    turn.say(intent.reply);
+    await attachInternationalReferenceCards(intent, turn);
+    return turn;
+  }
+
   const wasPlanned = trip.status === 'PLANNED';
   const changes = applyFieldChanges(trip, intent, turn);
-  if (changes.blocked) return turn;
+  if (changes.blocked) {
+    if (intent.intent !== 'book') {
+      const attached = await attachInternationalReferenceCards(intent, turn);
+      if (attached && !intent.reply) {
+        const place = titleCase(intent.destination ?? '');
+        turn.lines.length = 0;
+        turn.say(
+          `Here are live Google Flights and Google Hotels options for ${place} (mirrored into BookGuard for Demo Hold — no real payment taken). Click Add to package or Demo Book on any option, or tell me your dates and budget to refine!`
+        );
+      }
+    }
+    return turn;
+  }
 
   // "Change my travel date" without a value -> ask for it and remember what we asked.
   if (intent.pendingField && !changes.changed.has(intent.pendingField)) {
@@ -517,6 +647,49 @@ function titleCase(s: string) {
   return s.replace(/\b\w/g, c => c.toUpperCase());
 }
 
+/**
+ * When SERPAPI_KEY is configured on a live server (never in tests), attaches read-only
+ * Google Flights and Google Hotels reference cards for international destinations
+ * without mutating BookGuard's booking inventory or creating holds.
+ */
+async function attachInternationalReferenceCards(intent: TravelIntent, turn: Turn): Promise<boolean> {
+  if (!isSerpConfigured() || !intent.destination) return false;
+  if (resolveDestination(intent.destination)) return false;
+  const destHub = resolveInternationalHub(intent.destination);
+  const destName = destHub?.city ?? titleCase(intent.destination);
+  const destCode = destHub?.code ?? null;
+
+  const originCity = resolveCity(intent.origin);
+  const originHub = resolveInternationalHub(intent.origin);
+  const originCode = originCity?.code ?? originHub?.code ?? null;
+
+  const startDate = intent.startDate && intent.startDate >= today() ? intent.startDate : addDaysIso(today(), 14);
+  const nights = Math.max(1, Math.min(intent.durationDays ?? 3, 14) - 1 || 2);
+  const endDate = addDaysIso(startDate, nights);
+
+  try {
+    const { hotels, transport } = await searchInternationalReferenceOptions({
+      originCode,
+      destinationName: destName,
+      destinationCode: destCode,
+      startDate,
+      endDate
+    });
+    if (hotels.length > 0) {
+      turn.hotels = hotels;
+      turn.show.add('hotels');
+    }
+    if (transport.length > 0) {
+      turn.transport = transport;
+      turn.show.add('transport');
+    }
+    return hotels.length > 0 || transport.length > 0;
+  } catch (err) {
+    console.warn('[Chat] Live destination lookup failed (non-blocking):', (err as Error).message);
+    return false;
+  }
+}
+
 function applyFieldChanges(trip: TripState, intent: TravelIntent, turn: Turn): { changed: Set<string>; blocked: boolean } {
   const changed = new Set<string>();
   const now = today();
@@ -524,12 +697,36 @@ function applyFieldChanges(trip: TripState, intent: TravelIntent, turn: Turn): {
   if (intent.destination) {
     const dest = resolveDestination(intent.destination);
     if (!dest) {
+      const place = titleCase(intent.destination);
+      if (intent.reply) {
+        turn.say(intent.reply);
+        if (!/cannot|can't|unable|doesn't|does not|not currently|unsupported|domestic/i.test(intent.reply)) {
+          turn.say(`Note: BookGuard cannot currently execute bookings or check live availability for ${place} (supported booking destinations: ${SUPPORTED_DESTINATIONS}).`);
+        }
+        if (trip.destination) {
+          turn.say(`Your existing ${trip.destination.name} trip plan has been left unchanged.`);
+        }
+        return { changed, blocked: true };
+      }
       const knownCity = resolveCity(intent.destination);
-      turn.say(
-        knownCity
-          ? `I have travel connections from ${knownCity.name}, but no sightseeing data for it yet. I can plan trips to ${SUPPORTED_DESTINATIONS}.`
-          : `Sorry, I can't plan trips to ${titleCase(intent.destination)} yet in this demo. I can help with ${SUPPORTED_DESTINATIONS}.`
-      );
+      if (knownCity) {
+        turn.say(
+          `I have travel connections from ${knownCity.name}, but BookGuard cannot currently execute bookings or check sightseeing availability there (supported booking destinations: ${SUPPORTED_DESTINATIONS}). Would you like general planning guidance for ${knownCity.name} or a bookable trip to one of those destinations?`
+        );
+      } else if (intent.intent === 'book') {
+        const bookingKind = intent.target === 'hotel' ? 'hotel' : intent.transportMode ?? 'travel';
+        turn.say(
+          `BookGuard cannot currently execute ${bookingKind} bookings or check live availability for ${place} — bookings are currently limited to ${SUPPORTED_DESTINATIONS}. I can still help with general itinerary ideas and planning guidance for ${place} (please verify visa and entry rules with official sources for your nationality). How many days are you planning for ${place}?`
+        );
+      } else if (trip.destination) {
+        turn.say(
+          `I can't switch your bookable ${trip.destination.name} trip to ${place} — BookGuard cannot currently execute bookings or check live inventory outside ${SUPPORTED_DESTINATIONS}, so I've kept your ${trip.destination.name} plan unchanged. Would you like to keep ${trip.destination.name} or outline general itinerary ideas for ${place}?`
+        );
+      } else {
+        turn.say(
+          `I can't plan trips to ${place} for live booking right now — BookGuard cannot currently execute bookings or check live inventory for international or unsupported destinations (supported booking destinations: ${SUPPORTED_DESTINATIONS}). I can still help with general itinerary ideas and planning guidance for ${place} (always check official sources for visa or entry rules based on your nationality). How many days are you planning and what kind of experience are you looking for?`
+        );
+      }
       return { changed, blocked: true };
     }
     if (trip.destination?.id !== dest.id) {
@@ -740,13 +937,42 @@ function describeChanges(trip: TripState, changed: Set<string>, rebuilt: boolean
 // ---------------------------------------------------------------------------
 
 async function hotelOptions(trip: TripState): Promise<HotelOption[]> {
-  const dest = trip.destination ? destinationById(trip.destination.id) : null;
-  return dest ? rankHotels(await listHotels(dest), budgetTier(trip)) : [];
+  if (!trip.destination) return [];
+  const checkIn = trip.startDate ?? addDaysIso(today(), 14);
+  const checkOut = addDaysIso(checkIn, nightsFor(trip.durationDays ?? 3));
+  const dest = destinationById(trip.destination.id);
+  if (dest) {
+    return rankHotels(await listHotels(dest, trip.startDate ?? null, trip.startDate && trip.durationDays ? checkOut : null), budgetTier(trip));
+  }
+  if (isSerpConfigured()) {
+    const live = await searchInternationalReferenceOptions({
+      originCode: null,
+      destinationName: trip.destination.name,
+      destinationCode: trip.destination.code,
+      startDate: checkIn,
+      endDate: checkOut
+    });
+    return rankHotels(live.hotels, budgetTier(trip));
+  }
+  return [];
 }
 
 async function transportOptions(trip: TripState, mode: TransportMode | null): Promise<TransportOption[]> {
   if (!trip.destination || !trip.origin) return [];
-  const all = rankTransport(await listTransport(trip.origin.code, trip.destination.code), budgetTier(trip), mode ?? trip.preferredTransportMode);
+  const startDate = trip.startDate ?? addDaysIso(today(), 14);
+  let raw = await listTransport(trip.origin.code, trip.destination.code, trip.startDate);
+  if (!destinationById(trip.destination.id) && isSerpConfigured() && raw.every(o => o.source === 'demo')) {
+    const endDate = addDaysIso(startDate, nightsFor(trip.durationDays ?? 3));
+    const live = await searchInternationalReferenceOptions({
+      originCode: trip.origin.code,
+      destinationName: trip.destination.name,
+      destinationCode: trip.destination.code,
+      startDate,
+      endDate
+    });
+    if (live.transport.length > 0) raw = live.transport;
+  }
+  const all = rankTransport(raw, budgetTier(trip), mode ?? trip.preferredTransportMode);
   return mode ? all.filter(o => o.mode === mode) : all;
 }
 
@@ -858,7 +1084,7 @@ async function showOptions(trip: TripState, intent: TravelIntent, turn: Turn) {
     } else {
       turn.say(`Here are stays in ${trip.destination.name} for a ${TIER_LABEL[budgetTier(trip)]} trip:`);
     }
-    turn.hotels = list.slice(0, 4);
+    turn.hotels = list.slice(0, 8);
     turn.show.add('hotels');
     if (trip.status === 'PLANNED' && intent.optionWhich && intent.optionWhich !== 'current') turn.say(estimateLine(trip));
     return;
@@ -905,7 +1131,7 @@ async function showOptions(trip: TripState, intent: TravelIntent, turn: Turn) {
   } else {
     turn.say(`Here are ways to get from ${trip.origin.name} to ${trip.destination.name}:`);
   }
-  turn.transport = list.slice(0, 4);
+  turn.transport = list.slice(0, 8);
   turn.show.add('transport');
   if (trip.status === 'PLANNED' && intent.optionWhich && intent.optionWhich !== 'current') turn.say(estimateLine(trip));
 }
@@ -1158,7 +1384,7 @@ function describeBooking(r: BookingRequestRecord): string {
   if (r.duplicate) return `You already have a booking request for ${what} (status: ${r.status}).`;
   switch (r.status) {
     case 'HELD':
-      return `Demo booking request created for ${what}. The booking module reserved it for 45 seconds (booking ${r.bookingId}). Complete the demo payment before the hold expires; nothing has been charged.`;
+      return `Demo booking request created for ${what}. The booking module reserved it for 1 minute (booking ${r.bookingId}). Complete the demo payment before the hold expires; nothing has been charged.`;
     case 'PENDING_MODULE':
       return `Demo booking request created for ${what} and sent to the ${r.module}. This is a demo option, so no real booking has been made yet.`;
     case 'REJECTED':

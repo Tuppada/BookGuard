@@ -39,7 +39,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.list) {
     for (const e of EXPERIMENTS) console.log(`${e.id.padEnd(42)} [cat ${e.category}] ${e.title}`);
-    return;
+    process.exit(0);
   }
   const engine = (args.engine ?? 'pglite') as EngineKind;
   if (engine !== 'pglite' && engine !== 'postgres') throw new Error('--engine must be pglite or postgres');
@@ -63,9 +63,10 @@ async function main() {
   console.log(result.isolation.teardown);
   console.log(`Results: ${dir}`);
   process.exitCode = result.summary.failed === 0 ? 0 : 1;
+  process.exit(process.exitCode);
 }
 
 main().catch(err => {
   console.error(err instanceof Error ? err.message : err);
-  process.exitCode = 2;
+  process.exit(2);
 });

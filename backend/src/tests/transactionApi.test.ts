@@ -11,13 +11,18 @@ import type { FastifyInstance } from 'fastify';
 import { config } from '../config.js';
 import { initDb, query } from '../db/client.js';
 import { buildApp } from '../server.js';
+import { issueToken } from '../auth/session.js';
 
 let app: FastifyInstance;
+let operatorToken: string;
+let prevFaultInjection: string | undefined;
 
 before(async () => {
+  prevFaultInjection = process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = 'true';
   // Isolate in-process PGlite WASM engine
   config.databaseUrl = '';
-  await initDb();
+  await initDb({ seedPgliteDatasets: false });
 
   // Create isolated dataset rows for API tests
   await query(`CREATE TABLE dataset_customers (customer_id VARCHAR(32) PRIMARY KEY)`);
@@ -43,6 +48,7 @@ before(async () => {
   await query(`INSERT INTO dataset_activity_inventory VALUES ('slot-api', 'activity-api', 5, 50)`);
 
   app = await buildApp();
+  operatorToken = issueToken('api-test-operator', 'operator');
 });
 
 beforeEach(async () => {
@@ -52,6 +58,8 @@ beforeEach(async () => {
 
 after(async () => {
   await app?.close();
+  if (prevFaultInjection === undefined) delete process.env.BOOKGUARD_ALLOW_FAULT_INJECTION;
+  else process.env.BOOKGUARD_ALLOW_FAULT_INJECTION = prevFaultInjection;
 });
 
 async function api(
@@ -64,7 +72,10 @@ async function api(
     method,
     url,
     payload: payload as any,
-    headers
+    headers: {
+      Authorization: `Bearer ${operatorToken}`,
+      ...headers
+    }
   });
   return {
     status: res.statusCode,
@@ -208,7 +219,7 @@ describe('Phase 5 API Integration & Validation Tests (1 - 14)', () => {
 
     assert.equal(res.status, 409);
     assert.equal(res.body.state, 'ROLLED_BACK');
-    assert.ok(['VOIDED', 'REFUNDED'].includes(res.body.payment.status));
+    assert.equal(res.body.payment, undefined, 'Payment is never authorized before provider reservation failure');
   });
 
   // 8. compensation failure -> ROLLBACK_FAILED
@@ -358,7 +369,7 @@ describe('Phase 5 API Integration & Validation Tests (1 - 14)', () => {
           { type: 'hotel', resourceId: 'room-api', quantity: 1 },
           { type: 'flight', resourceId: 'flight-api', quantity: 1 }
         ],
-        failureSimulation: { reserve: { flight: 'flight failure' } }
+        failureSimulation: { confirm: { flight: 'flight confirmation failure' } }
       },
       { 'Idempotency-Key': 'key-audit-14' }
     );
@@ -377,7 +388,7 @@ describe('Phase 5 API Integration & Validation Tests (1 - 14)', () => {
     assert.ok(toStates.includes('RESERVING'));
     assert.ok(detailEvents.includes('PAYMENT_AUTHORIZED'));
     assert.ok(detailEvents.includes('PROVIDER_RESERVED'));
-    assert.ok(detailEvents.includes('PROVIDER_RESERVE_FAILED'));
+    assert.ok(detailEvents.includes('PROVIDER_CONFIRM_FAILED'));
     assert.ok(detailEvents.includes('SAGA_ROLLBACK_STARTED'));
     assert.ok(detailEvents.includes('COMPENSATION_STARTED'));
     assert.ok(detailEvents.includes('COMPENSATION_SUCCEEDED'));
