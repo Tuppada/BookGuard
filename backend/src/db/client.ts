@@ -36,6 +36,13 @@ export function getDatasetBootstrapState(): { pending: boolean; error: string | 
   return { pending: datasetBootstrapPending, error: datasetBootstrapError };
 }
 
+function isLowMemoryMode(): boolean {
+  if (process.env.BOOKGUARD_LOAD_REFERENCE_DATA === 'true') {
+    return false;
+  }
+  return process.env.BOOKGUARD_LOW_MEMORY === 'true' || process.env.RENDER === 'true';
+}
+
 export async function initDb(options: InitDbOptions = {}): Promise<void> {
   datasetBootstrapPending = false;
   datasetBootstrapError = null;
@@ -47,18 +54,40 @@ export async function initDb(options: InitDbOptions = {}): Promise<void> {
         connectionString: config.databaseUrl,
         connectionTimeoutMillis: 3000
       });
-      // Test connection
       await pool.query('SELECT 1');
-      pgPool = pool;
-      isPGlite = false;
-      console.log('[DB] Connected successfully to native PostgreSQL server.');
-      await runMigrations();
-      await importKaggleFlightFares();
-      await importReferenceData();
-      return;
     } catch (err) {
       if (pool) await pool.end().catch(() => {});
       console.warn('[DB] Native PostgreSQL connection failed, falling back to embedded PGlite WASM engine:', (err as Error).message);
+      pool = null;
+    }
+
+    if (pool) {
+      pgPool = pool;
+      isPGlite = false;
+      console.log('[DB] Connected successfully to native PostgreSQL server.');
+      try {
+        const schemaCheck = await pool.query(
+          `SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'inventory' LIMIT 1`
+        );
+        const hasSchema = (schemaCheck.rowCount ?? 0) > 0;
+        if (!hasSchema) {
+          await applySchemaAndSeed(true);
+        } else {
+          await runMigrations();
+        }
+
+        if (hasSchema && !isLowMemoryMode()) {
+          await importKaggleFlightFares();
+          await importReferenceData();
+        } else if (hasSchema) {
+          console.log('[DB] Low-memory mode active: skipping optional Kaggle historical/reference CSV imports.');
+        }
+      } catch (err) {
+        await pool.end().catch(() => {});
+        pgPool = null;
+        throw err;
+      }
+      return;
     }
   }
 
@@ -218,8 +247,12 @@ export async function applySchemaAndSeed(forceSchema = false): Promise<void> {
         await pgliteInstance.exec(seedSql);
       }
     }
-    await importKaggleFlightFares();
-    await importReferenceData();
+    if (!isLowMemoryMode()) {
+      await importKaggleFlightFares();
+      await importReferenceData();
+    } else {
+      console.log('[DB] Low-memory mode active: skipping optional Kaggle historical/reference CSV imports (set BOOKGUARD_LOAD_REFERENCE_DATA=true to load).');
+    }
     console.log('[DB] Schema and seed executed successfully.');
   } catch (err) {
     console.error('[DB] Error applying schema or seed:', err);
