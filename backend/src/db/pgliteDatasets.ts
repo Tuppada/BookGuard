@@ -296,21 +296,12 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
     }
   }
 
-  const customers = readCsv(datasetDir, 'bookguard_customers.csv');
-  const providers = readCsv(datasetDir, 'bookguard_providers.csv');
-  const flights = readCsv(datasetDir, 'bookguard_flights.csv');
-  const hotels = readCsv(datasetDir, 'bookguard_hotels(1).csv');
-  const vehicles = readCsv(datasetDir, 'bookguard_transport(1).csv');
-  const activities = readCsv(datasetDir, 'bookguard_activities.csv');
-  const roomInv = readCsv(datasetDir, 'bookguard_room_inventory.csv');
-  const actInv = readCsv(datasetDir, 'bookguard_activity_inventory.csv');
-  const trnInv = readCsv(datasetDir, 'bookguard_transport_inventory.csv');
-  const eventLogs = readCsv(datasetDir, 'bookguard_event_logs.csv');
-
   const ddlStatements = PGLITE_DATASET_DDL
     .split(';')
     .map(s => s.trim())
     .filter(Boolean);
+
+  const rowsLoaded: Record<string, number> = {};
 
   await withTransaction(async tx => {
     for (const stmt of ddlStatements) {
@@ -335,11 +326,22 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
       RESTART IDENTITY CASCADE
     `);
 
-    await batchInsert(
-      tx,
+    const seedTable = async (
+      table: string,
+      file: string,
+      columns: readonly string[],
+      mapRow: (r: CsvRow) => unknown[]
+    ) => {
+      const records = readCsv(datasetDir, file);
+      rowsLoaded[table] = records.length;
+      await batchInsert(tx, table, columns, records.map(mapRow));
+    };
+
+    await seedTable(
       'dataset_customers',
+      'bookguard_customers.csv',
       ['customer_id', 'customer_name', 'email', 'phone', 'preferred_currency', 'account_status', 'total_bookings', 'successful_bookings', 'cancelled_bookings', 'created_at'],
-      customers.map(r => [
+      r => [
         req(r, 'customer_id', 'bookguard_customers.csv'),
         req(r, 'customer_name', 'bookguard_customers.csv'),
         req(r, 'email', 'bookguard_customers.csv'),
@@ -350,14 +352,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         num(r, 'successful_bookings', 'bookguard_customers.csv'),
         num(r, 'cancelled_bookings', 'bookguard_customers.csv'),
         isoDate(r, 'created_at', 'bookguard_customers.csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_providers',
+      'bookguard_providers.csv',
       ['provider_id', 'provider_name', 'provider_type', 'api_endpoint', 'response_time_ms', 'reliability_score', 'supports_rollback', 'supports_idempotency', 'status'],
-      providers.map(r => [
+      r => [
         req(r, 'provider_id', 'bookguard_providers.csv'),
         req(r, 'provider_name', 'bookguard_providers.csv'),
         req(r, 'provider_type', 'bookguard_providers.csv'),
@@ -367,14 +369,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         bool(r, 'supports_rollback', 'bookguard_providers.csv'),
         bool(r, 'supports_idempotency', 'bookguard_providers.csv'),
         req(r, 'status', 'bookguard_providers.csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_flights',
+      'bookguard_flights.csv',
       ['flight_id', 'airline', 'flight_number', 'origin_airport', 'origin_city', 'destination_airport', 'destination_city', 'departure_date', 'departure_time', 'arrival_time', 'available_seats', 'price', 'currency'],
-      flights.map(r => [
+      r => [
         req(r, 'flight_id', 'bookguard_flights.csv'),
         req(r, 'airline', 'bookguard_flights.csv'),
         req(r, 'flight_number', 'bookguard_flights.csv'),
@@ -388,14 +390,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         num(r, 'available_seats', 'bookguard_flights.csv'),
         req(r, 'price', 'bookguard_flights.csv'),
         req(r, 'currency', 'bookguard_flights.csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_hotels',
+      'bookguard_hotels(1).csv',
       ['hotel_id', 'name', 'city', 'location', 'rating', 'reviews', 'price_per_night', 'currency', 'hotel_type'],
-      hotels.map(r => [
+      r => [
         req(r, 'hotel_id', 'bookguard_hotels(1).csv'),
         req(r, 'name', 'bookguard_hotels(1).csv'),
         req(r, 'city', 'bookguard_hotels(1).csv'),
@@ -405,14 +407,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         req(r, 'price_per_night', 'bookguard_hotels(1).csv'),
         req(r, 'currency', 'bookguard_hotels(1).csv'),
         req(r, 'hotel_type', 'bookguard_hotels(1).csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_vehicles',
+      'bookguard_transport(1).csv',
       ['vehicle_id', 'provider', 'vehicle_type', 'city', 'state', 'pickup_location', 'drop_location', 'price', 'currency', 'capacity'],
-      vehicles.map(r => [
+      r => [
         req(r, 'vehicle_id', 'bookguard_transport(1).csv'),
         req(r, 'provider', 'bookguard_transport(1).csv'),
         req(r, 'vehicle_type', 'bookguard_transport(1).csv'),
@@ -423,14 +425,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         req(r, 'price', 'bookguard_transport(1).csv'),
         req(r, 'currency', 'bookguard_transport(1).csv'),
         num(r, 'capacity', 'bookguard_transport(1).csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_activities',
+      'bookguard_activities.csv',
       ['activity_id', 'provider', 'activity_name', 'city', 'date', 'start_time', 'duration_hours', 'capacity', 'price_per_person', 'currency'],
-      activities.map(r => [
+      r => [
         req(r, 'activity_id', 'bookguard_activities.csv'),
         req(r, 'provider', 'bookguard_activities.csv'),
         req(r, 'activity_name', 'bookguard_activities.csv'),
@@ -441,14 +443,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         num(r, 'capacity', 'bookguard_activities.csv'),
         req(r, 'price_per_person', 'bookguard_activities.csv'),
         req(r, 'currency', 'bookguard_activities.csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_room_inventory',
+      'bookguard_room_inventory.csv',
       ['room_inventory_id', 'hotel_id', 'room_type', 'check_in', 'check_out', 'total_rooms', 'available_rooms', 'price_per_night', 'currency', 'status'],
-      roomInv.map(r => [
+      r => [
         req(r, 'room_inventory_id', 'bookguard_room_inventory.csv'),
         req(r, 'hotel_id', 'bookguard_room_inventory.csv'),
         req(r, 'room_type', 'bookguard_room_inventory.csv'),
@@ -459,14 +461,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         req(r, 'price_per_night', 'bookguard_room_inventory.csv'),
         req(r, 'currency', 'bookguard_room_inventory.csv'),
         req(r, 'status', 'bookguard_room_inventory.csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_activity_inventory',
+      'bookguard_activity_inventory.csv',
       ['activity_inventory_id', 'activity_id', 'date', 'start_time', 'total_capacity', 'booked_slots', 'available_slots', 'price_per_person', 'status'],
-      actInv.map(r => [
+      r => [
         req(r, 'activity_inventory_id', 'bookguard_activity_inventory.csv'),
         req(r, 'activity_id', 'bookguard_activity_inventory.csv'),
         isoDate(r, 'date', 'bookguard_activity_inventory.csv'),
@@ -476,14 +478,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         num(r, 'available_slots', 'bookguard_activity_inventory.csv'),
         req(r, 'price_per_person', 'bookguard_activity_inventory.csv'),
         req(r, 'status', 'bookguard_activity_inventory.csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_transport_inventory',
+      'bookguard_transport_inventory.csv',
       ['transport_inventory_id', 'vehicle_id', 'date', 'time_slot', 'total_capacity', 'booked_units', 'available_units', 'price', 'status'],
-      trnInv.map(r => [
+      r => [
         req(r, 'transport_inventory_id', 'bookguard_transport_inventory.csv'),
         req(r, 'vehicle_id', 'bookguard_transport_inventory.csv'),
         isoDate(r, 'date', 'bookguard_transport_inventory.csv'),
@@ -493,14 +495,14 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         num(r, 'available_units', 'bookguard_transport_inventory.csv'),
         req(r, 'price', 'bookguard_transport_inventory.csv'),
         req(r, 'status', 'bookguard_transport_inventory.csv')
-      ])
+      ]
     );
 
-    await batchInsert(
-      tx,
+    await seedTable(
       'dataset_event_logs',
+      'bookguard_event_logs.csv',
       ['event_id', 'transaction_id', 'booking_id', 'provider_id', 'event_type', 'resource_type', 'status', 'message', 'timestamp'],
-      eventLogs.map(r => [
+      r => [
         req(r, 'event_id', 'bookguard_event_logs.csv'),
         req(r, 'transaction_id', 'bookguard_event_logs.csv'),
         req(r, 'booking_id', 'bookguard_event_logs.csv'),
@@ -510,22 +512,10 @@ export async function initPgliteDatasets(options: { datasetDir?: string } = {}):
         req(r, 'status', 'bookguard_event_logs.csv'),
         req(r, 'message', 'bookguard_event_logs.csv'),
         req(r, 'timestamp', 'bookguard_event_logs.csv')
-      ])
+      ]
     );
   });
 
-  const rowsLoaded = {
-    dataset_customers: customers.length,
-    dataset_providers: providers.length,
-    dataset_flights: flights.length,
-    dataset_hotels: hotels.length,
-    dataset_vehicles: vehicles.length,
-    dataset_activities: activities.length,
-    dataset_room_inventory: roomInv.length,
-    dataset_activity_inventory: actInv.length,
-    dataset_transport_inventory: trnInv.length,
-    dataset_event_logs: eventLogs.length
-  };
   const totalRows = Object.values(rowsLoaded).reduce((a, b) => a + b, 0);
   console.log(`[DB] Initialized ${ALL_REQUIRED_DATASET_TABLES.length} PGlite dataset_* tables (${totalRows} rows from ${datasetDir}).`);
 
