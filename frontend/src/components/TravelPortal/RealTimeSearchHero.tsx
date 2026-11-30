@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { 
   Plane, 
   Train, 
@@ -44,7 +44,13 @@ export const RealTimeSearchHero: React.FC<RealTimeSearchHeroProps> = ({
   activeCategory,
   onCategoryChange
 }) => {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const today = new Date();
+  const todayIso = [
+    today.getFullYear(),
+    String(today.getMonth() + 1).padStart(2, '0'),
+    String(today.getDate()).padStart(2, '0')
+  ].join('-');
+  const dateInputRef = useRef<HTMLInputElement>(null);
   const [origin, setOrigin] = useState('BLR');
   const [destination, setDestination] = useState('GOI');
   const [travelDate, setTravelDate] = useState(todayIso);
@@ -312,22 +318,53 @@ export const RealTimeSearchHero: React.FC<RealTimeSearchHeroProps> = ({
           <label style={{ display: 'block', color: '#94a3b8', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', marginBottom: 4 }}>
             Departure Date
           </label>
-          <input
-            type="date"
-            value={travelDate}
-            min={todayIso}
-            onChange={(e) => setTravelDate(e.target.value)}
-            style={{
-              width: '100%',
-              background: 'transparent',
-              border: 'none',
-              color: '#f8fafc',
-              fontSize: '0.92rem',
-              fontWeight: 700,
-              outline: 'none',
-              cursor: 'pointer'
-            }}
-          />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input
+              ref={dateInputRef}
+              type="date"
+              value={travelDate}
+              min={todayIso}
+              onChange={(e) => setTravelDate(e.target.value)}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                background: 'transparent',
+                border: 'none',
+                color: '#f8fafc',
+                colorScheme: 'dark',
+                fontSize: '0.92rem',
+                fontWeight: 700,
+                outline: 'none',
+                cursor: 'pointer'
+              }}
+            />
+            <button
+              type="button"
+              aria-label="Choose departure date"
+              title="Choose departure date"
+              onClick={() => {
+                const input = dateInputRef.current;
+                if (!input) return;
+                if (typeof input.showPicker === 'function') input.showPicker();
+                else input.focus();
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 32,
+                height: 32,
+                flexShrink: 0,
+                border: '1px solid rgba(255, 255, 255, 0.15)',
+                borderRadius: 8,
+                background: 'rgba(56, 189, 248, 0.12)',
+                color: '#38bdf8',
+                cursor: 'pointer'
+              }}
+            >
+              <Calendar size={16} />
+            </button>
+          </div>
         </div>
 
         {/* Passengers / Guests */}
