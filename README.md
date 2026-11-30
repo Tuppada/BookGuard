@@ -15,14 +15,16 @@ By unifying **PostgreSQL database-backed reservation locks**, a **backward-compe
 1. [Core Integrity Guarantees & Invariants](#-core-integrity-guarantees--invariants)
 2. [Platform Architecture & Engine Components](#-platform-architecture--engine-components)
 3. [Repository Directory Structure](#-repository-directory-structure)
-4. [Quickstart: Setup & Running](#-quickstart-setup--running)
-5. [Database Architecture & Setup](#-database-architecture--setup)
-6. [Interactive Demonstration Flows](#-interactive-demonstration-flows)
-7. [Automated Testing Suite](#-automated-testing-suite)
-8. [Phase 8 Stress & Failure Experiments](#-phase-8-stress--failure-experiments)
-9. [Phase 9 Research Evaluation & Findings](#-phase-9-research-evaluation--findings)
-10. [Research Limitations & Boundaries](#-research-limitations--boundaries)
-11. [Research Paper & In-Depth Documentation](#-research-paper--in-depth-documentation)
+4. [Live Deployment](#-live-deployment)
+5. [Quickstart: Setup & Running](#-quickstart-setup--running)
+6. [Database Architecture & Setup](#-database-architecture--setup)
+7. [Interactive Demonstration Flows](#-interactive-demonstration-flows)
+8. [Automated Testing Suite](#-automated-testing-suite)
+9. [Agentware Trap Pack Results](#agentware-trap-pack-results)
+10. [Phase 8 Stress & Failure Experiments](#-phase-8-stress--failure-experiments)
+11. [Phase 9 Research Evaluation & Findings](#-phase-9-research-evaluation--findings)
+12. [Research Limitations & Boundaries](#-research-limitations--boundaries)
+13. [Research Paper & In-Depth Documentation](#-research-paper--in-depth-documentation)
 
 ---
 
@@ -128,6 +130,18 @@ BookGuard/
 ├── RESEARCH_PAPER.md                     # Academic research paper on BookGuard findings
 └── README.md                             # This executive document
 ```
+
+---
+
+## 🌐 Live Deployment
+
+BookGuard is deployed here:
+
+- **Frontend (Vercel):** [https://book-guard-2exm.vercel.app/](https://book-guard-2exm.vercel.app/)
+- **Backend (Render):** [https://bookguard-7.onrender.com/](https://bookguard-7.onrender.com/)
+- **Backend health check:** [https://bookguard-7.onrender.com/api/health](https://bookguard-7.onrender.com/api/health)
+
+The deployed frontend uses `VITE_API_URL=https://bookguard-7.onrender.com` to reach the backend. If the site or API is unavailable, give the backend a moment to start and refresh. If it still does not work, follow the [Quickstart](#-quickstart-setup--running) below to run the frontend and backend locally.
 
 ---
 
