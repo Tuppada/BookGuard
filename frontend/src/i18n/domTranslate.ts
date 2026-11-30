@@ -29,7 +29,7 @@ const patterns = (Object.keys(UI_PATTERNS) as Lang[]).reduce((acc, l) => {
 // ---- Machine-translation fallback (anything the curated dictionary does not cover) ----------------------------
 // Numbers / times / prices are masked as 9001, 9002… before translating, so "Complete payment within 00:49" is
 // one cache entry, not one per second, and the real values are put back afterwards.
-const BASE_URL = (import.meta as any).env?.VITE_API_URL || '';
+const BASE_URL = ((import.meta as any).env?.VITE_API_URL || '').replace(/\/+$/, '');
 const loadCache = (l: Lang): Record<string, string> => {
   try { return JSON.parse(localStorage.getItem(`bg_mt_${l}`) || '{}'); } catch { return {}; }
 };
@@ -37,7 +37,8 @@ const mtCache: Record<Lang, Record<string, string>> = { hi: loadCache('hi'), kn:
 const persist = (l: Lang) => { try { localStorage.setItem(`bg_mt_${l}`, JSON.stringify(mtCache[l])); } catch { /* storage full or blocked */ } };
 const pending: Record<Lang, Set<string>> = { hi: new Set(), kn: new Set() };
 const inflight = new Set<string>();
-const failed = new Set<string>();
+const failed = new Map<string, number>();
+const RETRY_FAILED_AFTER_MS = 30_000;
 let flushTimer: number | null = null;
 
 const NUM = /\d[\d:,./-]*\d|\d/g;
@@ -64,10 +65,35 @@ function eligible(masked: string): boolean {
 }
 function queue(lang: Lang, masked: string) {
   const key = `${lang}|${masked}`;
-  if (inflight.has(key) || failed.has(key)) return;
+  const retryAfter = failed.get(key);
+  if (inflight.has(key) || (retryAfter !== undefined && retryAfter > Date.now())) return;
+  failed.delete(key);
   pending[lang].add(masked);
   if (flushTimer === null) flushTimer = window.setTimeout(flush, 250);
 }
+
+function isValidTranslation(source: string, translated: string | null): translated is string {
+  return !!translated && translated !== source && unmask(translated, mask(source).nums) !== null;
+}
+
+function parseGoogleTranslation(data: unknown): string | null {
+  if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
+  const translated = data[0].map(segment =>
+    Array.isArray(segment) && typeof segment[0] === 'string' ? segment[0] : ''
+  ).join('');
+  return translated.trim() ? translated : null;
+}
+
+async function translateWithGoogle(lang: Lang, text: string): Promise<string | null> {
+  const query = new URLSearchParams({ client: 'gtx', sl: 'en', tl: lang, dt: 't', q: text });
+  const res = await fetch(`https://translate.googleapis.com/translate_a/single?${query}`, {
+    signal: AbortSignal.timeout(8000),
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer'
+  });
+  return res.ok ? parseGoogleTranslation(await res.json()) : null;
+}
+
 async function flush() {
   flushTimer = null;
   let changed = false;
@@ -75,6 +101,7 @@ async function flush() {
     const batch = [...pending[lang]].slice(0, 50);
     batch.forEach(t => { pending[lang].delete(t); inflight.add(`${lang}|${t}`); });
     if (batch.length === 0) continue;
+    const needsFallback: string[] = [];
     try {
       const res = await fetch(`${BASE_URL}/api/translate`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang, texts: batch })
@@ -82,14 +109,35 @@ async function flush() {
       const data = res.ok ? await res.json() : null;
       batch.forEach((t, i) => {
         const out = data?.success ? data.translations?.[i] : null;
-        if (out && out !== t) { mtCache[lang][t] = out; changed = true; } else failed.add(`${lang}|${t}`);
+        if (isValidTranslation(t, out)) { mtCache[lang][t] = out; changed = true; } else needsFallback.push(t);
       });
-      persist(lang);
     } catch {
-      batch.forEach(t => failed.add(`${lang}|${t}`)); // backend unreachable: leave the English text
-    } finally {
-      batch.forEach(t => inflight.delete(`${lang}|${t}`));
+      needsFallback.push(...batch);
     }
+
+    let next = 0;
+    let fallbackFailed = false;
+    await Promise.all(Array.from({ length: Math.min(6, needsFallback.length) }, async () => {
+      while (next < needsFallback.length) {
+        const text = needsFallback[next++];
+        try {
+          const translated = await translateWithGoogle(lang, text);
+          if (isValidTranslation(text, translated)) {
+            mtCache[lang][text] = translated;
+            changed = true;
+          } else {
+            failed.set(`${lang}|${text}`, Date.now() + RETRY_FAILED_AFTER_MS);
+            fallbackFailed = true;
+          }
+        } catch {
+          failed.set(`${lang}|${text}`, Date.now() + RETRY_FAILED_AFTER_MS);
+          fallbackFailed = true;
+        }
+      }
+    }));
+    if (fallbackFailed) console.warn('[i18n] Some UI text could not be translated; it will be retried later.');
+    persist(lang);
+    batch.forEach(t => inflight.delete(`${lang}|${t}`));
   }
   if (changed && current !== 'en') setLanguage(current); // re-apply with the new translations
   if (pending.hi.size || pending.kn.size) flushTimer = window.setTimeout(flush, 250);

@@ -43,10 +43,19 @@ import { TransactionOpsView } from './components/TransactionOps/TransactionOpsVi
 
 const AppInner: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLogout }) => {
   const [currentView, setCurrentView] = useState<'trip_guide' | 'ai_planner' | 'my_trips' | 'sentinel' | 'plugin_sdk' | 'ops' | 'tx_ops' | 'demo' | 'inventory'>('ai_planner');
-  const [lang, setLang] = useState<Language>('en');
+  const [lang, setLang] = useState<Language>(() => {
+    try {
+      const saved = localStorage.getItem('bg_language');
+      if (saved === 'hi' || saved === 'kn') return saved;
+    } catch { /* use English when browser storage is unavailable */ }
+    return 'en';
+  });
 
   // Translate every screen (not just the few components that call translate()) whenever the language changes.
-  useEffect(() => { setLanguage(lang); }, [lang]);
+  useEffect(() => {
+    setLanguage(lang);
+    try { localStorage.setItem('bg_language', lang); } catch { /* language still works for this session */ }
+  }, [lang]);
 
   // Inventory & System State
   const [inventoryItems, setInventoryItems] = useState<any[]>([]);
